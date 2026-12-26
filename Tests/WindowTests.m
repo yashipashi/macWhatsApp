@@ -1,0 +1,510 @@
+#import "MWApp.h"
+#import "MWPinnedGrid.h"
+#import "MWMutedGroups.h"
+#define CheckUI(expr) do { if (!(expr)) { fprintf(stderr, "Window check failed on line %d: %s\n", __LINE__, #expr); exit(1); } } while(0)
+
+// This translation unit only belongs to the isolated demo target.
+// Check the synthetic fixture pixel-for-pixel, including the quiet zone.
+// These tests do not load a live account or require Vision hardware.
+static void verifyQR(NSView *view, NSArray<NSString *> *modules) {
+    NSBitmapImageRep *rep=[view bitmapImageRepForCachingDisplayInRect:view.bounds];
+    [view cacheDisplayInRect:view.bounds toBitmapImageRep:rep];
+    NSInteger n=modules.count, w=rep.pixelsWide, side=w/(n+8), margin=(w-n*side)/2;
+    CheckUI(w==rep.pixelsHigh && side>=1 && margin>=4*side && rep.bitsPerSample==8);
+    for (NSInteger y=0;y<w;y++) for (NSInteger x=0;x<w;x++) {
+        BOOL inside=x>=margin && y>=margin && x<margin+n*side && y<margin+n*side;
+        BOOL dark=inside && [modules[(y-margin)/side] characterAtIndex:(x-margin)/side]=='1';
+        NSUInteger rgba[5]={0};
+        [rep getPixel:rgba atX:x y:y];
+        CheckUI(rgba[0]==(dark ? 0 : 255) && rgba[0]==rgba[1] && rgba[1]==rgba[2]);
+    }
+    puts("PASS QR pixels match the Rust fixture with a clear four-module border");
+}
+
+static void snapshot(NSView *view, NSString *name) {
+    [view layoutSubtreeIfNeeded];
+    [view displayIfNeeded];
+    if (!NSProcessInfo.processInfo.environment[@"MW_TEST_IMAGES"]) return;
+    NSBitmapImageRep *rep=[view bitmapImageRepForCachingDisplayInRect:view.bounds];
+    [view cacheDisplayInRect:view.bounds toBitmapImageRep:rep];
+    NSData *png=[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+    CheckUI([png writeToFile:[@"build/" stringByAppendingString:name] atomically:YES]);
+}
+
+@interface MWSharedSheet : NSWindow
+- (instancetype)initForChat:(NSString *)chat owner:(MWAccount *)owner;
+- (void)loadSnapshot:(MWRow *)event;
+- (void)changed:(id)sender;
+- (void)openMessage:(id)sender;
+@property (readonly) NSString *messageID;
+@end
+
+static void verifySharedWindow(MWAccount *account) {
+    MWSharedSheet *sheet=[[MWSharedSheet alloc] initForChat:@"trail@g.us" owner:account];
+    [sheet loadSnapshot:@{
+        @"media":@[@{@"id":@"other-photo", @"chat":@"different", @"content":@{@"kind":@"image"}},
+                   @{@"id":@"p", @"chat":@"trail@g.us", @"content":@{@"kind":@"image", @"caption":@"Sunrise"}}],
+        @"docs":@[@{@"id":@"d", @"content":@{@"file_name":@"Route.pdf"}}],
+        @"links":@[@{@"message":@"l", @"url":@"https://example.invalid/test", @"title":@"Trail guide"}]
+    }];
+    NSSegmentedControl *tabs=nil;
+    NSSearchField *filter=nil;
+    NSTableView *list=nil;
+    for (NSView *child in sheet.contentView.subviews) {
+        if ([child isKindOfClass:NSSegmentedControl.class]) tabs=(id)child;
+        if ([child isKindOfClass:NSSearchField.class]) filter=(id)child;
+        if ([child isKindOfClass:NSScrollView.class]) list=[(NSScrollView *)child documentView];
+    }
+    CheckUI(tabs.enabled && filter.enabled && list.numberOfRows==1);
+    [sheet.contentView layoutSubtreeIfNeeded];
+    for (NSInteger i=0;i<3;i++) {
+        tabs.selectedSegment=i;
+        filter.stringValue=@"unmatched";
+        [sheet changed:nil];
+        CheckUI(!list.numberOfRows && list.selectedRow==-1);
+        filter.stringValue=@[@"sunrise",@"route",@"example.invalid"][i];
+        [sheet changed:nil];
+        CheckUI(list.numberOfRows==1 && list.selectedRow==0);
+        NSTableCellView *cell=[list viewAtColumn:0 row:0 makeIfNecessary:YES];
+        CheckUI(([cell.textField.stringValue isEqual:@[@"Sunrise",@"Route.pdf",@"Trail guide"][i]]));
+        [sheet openMessage:nil];
+        CheckUI(([sheet.messageID isEqual:@[@"p",@"d",@"l"][i]]));
+    }
+    [sheet close];
+    puts("PASS shared media, documents and links, search, chat isolation and message targets");
+}
+// Wrappers are compiled only for the offline demo. No user sound directory,
+// live account, sound device or notification authorization is involved.
+extern NSString *MWTestImportSound(NSURL *url,NSURL *folder);
+extern NSString *MWTestManagedSound(id value);
+
+static void silentFixture(NSURL *url, AVAudioFrameCount frames) {
+    NSDictionary *settings=@{AVFormatIDKey:@(kAudioFormatLinearPCM),AVSampleRateKey:@8000,
+        AVNumberOfChannelsKey:@1,AVLinearPCMBitDepthKey:@16,AVLinearPCMIsFloatKey:@NO};
+    AVAudioFile *file=[[AVAudioFile alloc] initForWriting:url settings:settings error:NULL];
+    CheckUI(file);
+    AVAudioPCMBuffer *silence=[[AVAudioPCMBuffer alloc] initWithPCMFormat:file.processingFormat frameCapacity:frames];
+    silence.frameLength=frames;
+    memset(silence.floatChannelData[0],0,frames*sizeof(float));
+    CheckUI([file writeFromBuffer:silence error:NULL]);
+    file=nil;
+}
+
+static void verifySounds(MWApp *app,MWAccount *account) {
+    NSFileManager *fm=NSFileManager.defaultManager;
+    NSURL *tmp=[[NSURL fileURLWithPath:NSTemporaryDirectory()] URLByAppendingPathComponent:NSUUID.UUID.UUIDString isDirectory:YES];
+    CheckUI([fm createDirectoryAtURL:tmp withIntermediateDirectories:NO attributes:nil error:NULL]);
+    NSURL *ok=[tmp URLByAppendingPathComponent:@"ok.wav"], *longClip=[tmp URLByAppendingPathComponent:@"long.wav"];
+    NSURL *bad=[tmp URLByAppendingPathComponent:@"invalid.wav"],*folder=[tmp URLByAppendingPathComponent:@"import"];
+    silentFixture(ok,2000);
+    silentFixture(longClip,240000);
+    CheckUI([@"invalid" writeToURL:bad atomically:YES encoding:NSUTF8StringEncoding error:NULL]);
+    CheckUI(!MWTestImportSound(tmp,folder) && !MWTestImportSound(bad,folder) && !MWTestImportSound(longClip,folder));
+    NSString *name=MWTestImportSound(ok,folder);
+    CheckUI([name hasPrefix:@"macWhatsApp-"] && [name.pathExtension isEqual:@"caf"]);
+    AVAudioFile *audio=[[AVAudioFile alloc] initForReading:[folder URLByAppendingPathComponent:name] error:NULL];
+    CheckUI(audio.length==2000 && audio.fileFormat.sampleRate==8000 && audio.fileFormat.channelCount==1);
+    CheckUI([fm contentsOfDirectoryAtURL:folder includingPropertiesForKeys:nil options:0 error:NULL].count==1);
+    NSDictionary *custom=@{@"custom":name};
+    CheckUI([MWTestManagedSound(custom) isEqual:name]);
+    CheckUI([MWTestManagedSound(@"receive") isEqual:@"receive.wav"] && [MWTestManagedSound(@"alert") isEqual:@"alert.wav"]);
+    CheckUI(!MWTestManagedSound(@{@"custom":@"macWhatsApp-../other.caf"}) && !MWTestManagedSound(@{@"custom":@"wrong.caf"}));
+    CheckUI(![app soundForEvent:@{} chat:@{@"notification_sound":@"none"} account:account]);
+    CheckUI([[app soundForEvent:@{} chat:@{@"notification_sound":@"system"} account:account] isEqual:UNNotificationSound.defaultSound]);
+    CheckUI([[app soundForEvent:@{} chat:@{@"notification_sound":custom} account:account] isEqual:[UNNotificationSound soundNamed:name]]);
+    // Override only the volatile argument domain for this synthetic process.
+    NSDictionary *previous=[Prefs volatileDomainForName:NSArgumentDomain];
+    NSMutableDictionary *args=previous.mutableCopy;
+    args[@"MessageSound"]=@"none"; args[@"MentionSound"]=@"alert";
+    [Prefs setVolatileDomain:args forName:NSArgumentDomain];
+    MWRow *mention=@{@"message":@{@"mentions":@[@{@"id":@"mention-all"}]}};
+    CheckUI(![app soundForEvent:mention chat:@{@"kind":@"direct"} account:account]);
+    CheckUI([[app soundForEvent:mention chat:@{@"kind":@"group"} account:account] isEqual:[UNNotificationSound soundNamed:@"alert.wav"]]);
+    CheckUI((![app soundForEvent:mention chat:@{@"kind":@"group",@"notification_sound":@"none"} account:account]));
+    [Prefs setVolatileDomain:previous forName:NSArgumentDomain];
+    CheckUI([fm removeItemAtURL:tmp error:NULL]);
+    puts("PASS custom sound import, invalid and 30-second rejection, managed filenames and notification selection");
+}
+@interface MWApp (PickerTesting)
+- (NSMenu *)actionsForSticker:(NSString *)path;
+- (void)pickRow:(NSMenuItem *)sender;
+@end
+@interface MWPickerAccount : MWAccount
+@property MWRow *lastCommand;
+@end
+@implementation MWPickerAccount
+- (void)send:(MWRow *)command { _lastCommand=command; }
+@end
+
+// Count requests, not time. The demo's normal updateBadge is a no-op.
+@interface MWEventProbe : MWApp
+- (void)verify;
+@end
+@implementation MWEventProbe {
+    NSUInteger _renders, _badges;
+}
+- (void)render { _renders++; }
+- (void)updateBadge { _badges++; }
+- (void)verify {
+    _demo=YES;
+    _active=[MWAccount new]; _active.demo=YES;
+    MWAccount *other=[MWAccount new]; other.demo=YES;
+    _accounts=[@[_active,other] mutableCopy];
+    _store=_active.store;
+    MWRow *change=@{@"type":@"ChatUpdated",@"item":@{@"id":@"open",@"unread":@2}};
+    [_store apply:change]; _store.selection=@"open";
+    [self receive:@[@{@"type":@"DownloadProgress",@"chat":@"open",@"message":@"m",@"percent":@23},
+                    @{@"type":@"CallVideo",@"local":@YES},
+                    @{@"type":@"Presence",@"id":@"other",@"online":@YES},
+                    @{@"type":@"Typing",@"chat":@"other",@"activity":@"Composing"},
+                    @{@"type":@"MessageUpdated",@"item":@{@"chat":@"other",@"id":@"m"}}] account:_active];
+    CheckUI(!_renders && !_badges && [_store.presence[@"other"][@"online"] boolValue]);
+    CheckUI([_store.activity[@"other"] isEqual:@"Composing"]);
+    [self receive:@[change,@{@"type":@"CallVideo"}] account:other];
+    CheckUI(!_renders && _badges==1);
+    [self receive:@[@{@"type":@"Presence",@"id":@"open",@"online":@YES}] account:_active];
+    CheckUI(_renders==1);
+    _locked=YES;
+    [self receive:@[@{@"type":@"Typing",@"chat":@"open",@"activity":@"RecordingAudio"}] account:_active];
+    CheckUI(_renders==1 && _badges==1 && [_store.activity[@"open"] isEqual:@"RecordingAudio"]);
+}
+@end
+@implementation MWApp (WindowTests)
+- (void)exerciseMutedGroups {
+    // Keep these mute settings and unread counts entirely in a second offline
+    // account so the original demo's chats, selection and draft survive.
+    MWAccount *primary=_active;
+    MWRow *priorTile=_mutedGroupPin.copy;
+    NSString *selection=_store.selection, *draft=_input.string.copy;
+    MWPickerAccount *fixture=[MWPickerAccount new];
+    fixture.uid=NSUUID.UUID.UUIDString; fixture.demo=YES;
+    [fixture.store apply:@{@"type":@"Link",@"state":@"Connected"}];
+    NSMutableArray *members=[NSMutableArray array];
+    for (NSInteger i=0;i<151;i++) [members addObject:[NSString stringWithFormat:@"member%ld@example.invalid",i]];
+    MWRow *(^group)(NSString *,NSInteger,NSDictionary *)=^MWRow *(NSString *name,NSInteger unread,NSDictionary *flags) {
+        NSMutableDictionary *row=[@{@"id":[name stringByAppendingString:@"@g.us"],@"name":name,@"kind":@"group",
+            @"unread":@(unread),@"last_activity":@100} mutableCopy];
+        [row addEntriesFromDictionary:flags];
+        return row.copy;
+    };
+    MWRow *forever=group(@"Indefinite",3,@{@"muted_until":@0});
+    MWRow *timed=group(@"Temporary",4,@{@"muted_until":@(NSDate.date.timeIntervalSince1970+3600),@"last_activity":@200});
+    MWRow *pin=group(@"Important",20,@{@"pinned":@YES,@"muted_until":@0});
+    MWRow *unmuted=group(@"Large",21,@{@"participants":members.copy,@"last_activity":@150});
+    MWRow *expired=group(@"Expired",25,@{@"muted_until":@1});
+    MWRow *direct=@{@"id":@"solo@example.invalid",@"kind":@"direct",@"name":@"Solo",@"last_activity":@1,
+                    @"unread":@22,@"muted_until":@0};
+    NSArray *chats=@[forever,timed,pin,unmuted,expired,direct,group(@"Private",23,@{@"locked":@YES,@"muted_until":@0}),
+                     group(@"Archived",24,@{@"archived":@YES,@"muted_until":@0})];
+    [fixture.store apply:@{@"type":@"Chats",@"items":chats}];
+    [_accounts addObject:fixture];
+    [self activate:fixture];
+    [_root layoutSubtreeIfNeeded];
+    CheckUI([_filter isEqual:@"All"] && _pinnedCount==1 && _rows.count==4);
+    CheckUI(([[_rows valueForKeyPath:@"chat.id"] isEqual:@[pin[@"id"],unmuted[@"id"],expired[@"id"],direct[@"id"]]]));
+    CheckUI([_mutedGroupPin[@"id"] isEqual:@"mw:muted-groups"] && [_mutedGroupPin[@"kind"] isEqual:@"mutedGroups"]);
+    CheckUI([_mutedGroupPin[@"count"] integerValue]==2 && [_mutedGroupPin[@"unread"] integerValue]==7);
+    CheckUI(!_store.chats[_mutedGroupPin[@"id"]] && !_store.selection);
+    CheckUI(_table.numberOfRows==4 && [_table viewAtColumn:0 row:0 makeIfNecessary:YES]==_pinnedGrid);
+    CheckUI([self sidebarRowForChatIndex:0]==0 && [self sidebarRowForChatIndex:1]==1);
+    CheckUI(_pinnedGrid.subviews.count==2);
+    NSButton *tile=nil;
+    for (NSView *view in _pinnedGrid.subviews)
+        if ([view isKindOfClass:NSButton.class] && [[(NSButton *)view accessibilityLabel] isEqual:@"Muted Groups"]) tile=(NSButton *)view;
+    CheckUI(tile && tile.enabled && tile.action);
+    NSMenuItem *shortcut=[NSMenuItem new]; shortcut.tag=0;
+    [self pickRow:shortcut];
+    CheckUI([_store.selection isEqual:pin[@"id"]]);
+    // An invisible row's update changes the aggregate even though the real
+    // rows and the tile's Boolean unread state have not changed.
+    [self receive:@[@{@"type":@"ChatUpdated",@"item":group(@"Indefinite",5,@{@"muted_until":@0})}] account:fixture];
+    CheckUI([_mutedGroupPin[@"unread"] integerValue]==9 && [tile.accessibilityHelp containsString:@"9"]);
+    CheckUI([NSApp sendAction:tile.action to:tile.target from:tile]);
+    [_root layoutSubtreeIfNeeded];
+    CheckUI([_filter isEqual:@"Muted Groups"] && !_mutedGroupPin && !_pinnedCount && !_backToChats.hidden);
+    CheckUI(([[_rows valueForKeyPath:@"chat.id"] isEqual:@[timed[@"id"],forever[@"id"]]]));
+    CheckUI([_store.selection isEqual:pin[@"id"]]); // Opening a collection never opens a chat.
+    [self pickRow:shortcut];
+    CheckUI([_store.selection isEqual:timed[@"id"]]);
+    CheckUI([NSApp sendAction:_backToChats.action to:_backToChats.target from:_backToChats]);
+    [_root layoutSubtreeIfNeeded];
+    CheckUI([_filter isEqual:@"All"] && _mutedGroupPin && _backToChats.hidden && [_store.selection isEqual:timed[@"id"]]);
+
+    // Change just the local override. The underlying roster and WhatsApp
+    // mute state must stay intact, but the filtered rows must be rebuilt.
+    [_mutedGroups setKeptInChats:YES forChat:forever[@"id"]];
+    [self refreshList];
+    CheckUI([[_rows valueForKeyPath:@"chat.id"] containsObject:forever[@"id"]] && MWMuted(_store.chats[forever[@"id"]]));
+    CheckUI([_mutedGroupPin[@"count"] integerValue]==1 && [_mutedGroupPin[@"unread"] integerValue]==4);
+    [_mutedGroups setKeptInChats:NO forChat:forever[@"id"]];
+    [self refreshList];
+    CheckUI(![[_rows valueForKeyPath:@"chat.id"] containsObject:forever[@"id"]]);
+    CheckUI([_mutedGroupPin[@"count"] integerValue]==2 && [_mutedGroupPin[@"unread"] integerValue]==9);
+
+    _search.stringValue=@"Indefinite";
+    [self controlTextDidChange:[NSNotification notificationWithName:NSControlTextDidChangeNotification object:_search]];
+    CheckUI(!_mutedGroupPin && !_pinnedCount && _rows.count==1 && [_rows[0][@"chat"][@"id"] isEqual:forever[@"id"]]);
+    [self filter:@"Groups"];
+    CheckUI(!_mutedGroupPin && _rows.count==5);
+    [self filter:@"All"];
+    // With no real pin, the collection still occupies row zero. A mouse
+    // selection of the following row must select the first real chat.
+    [self receive:@[@{@"type":@"ChatRemoved",@"chat":pin[@"id"]}] account:fixture];
+    CheckUI(!_pinnedCount && _mutedGroupPin && _rows.count==3 && _table.numberOfRows==4);
+    CheckUI([self sidebarRowForChatIndex:0]==1 && [_table viewAtColumn:0 row:0 makeIfNecessary:YES]==_pinnedGrid);
+    [_table selectRowIndexes:[NSIndexSet indexSetWithIndex:1] byExtendingSelection:NO];
+    CheckUI([_store.selection isEqual:unmuted[@"id"]]);
+    [self receive:@[@{@"type":@"ChatRemoved",@"chat":direct[@"id"]},@{@"type":@"ChatRemoved",@"chat":expired[@"id"]},
+                    @{@"type":@"ChatRemoved",@"chat":unmuted[@"id"]}] account:fixture];
+    CheckUI(!_rows.count && _table.numberOfRows==1 && _mutedGroupPin && !_pinnedCount);
+    [self activate:primary];
+    [_accounts removeObject:fixture];
+    [Prefs removeObjectForKey:[fixture.uid stringByAppendingString:@".MutedGroups"]];
+    CheckUI((!priorTile && !_mutedGroupPin) || [priorTile isEqual:_mutedGroupPin]);
+    CheckUI([_store.selection isEqual:selection] && [_input.string isEqual:draft]);
+    puts("PASS permanent, timed and expired mutes, exclusions, unread updates, local overrides, search, navigation and account restoration");
+}
+- (void)exerciseBackgroundEvents {
+    [[MWEventProbe new] verify];
+    NSString *jid=@"maya@example.invalid";
+    NSInteger index=[[_rows valueForKeyPath:@"chat.id"] indexOfObject:jid];
+    CheckUI(index!=NSNotFound);
+    MWChatCell *cell=[_table viewAtColumn:0 row:[self sidebarRowForChatIndex:index] makeIfNecessary:YES];
+    NSTextField *preview=[cell valueForKey:@"preview"];
+    NSString *original=preview.stringValue, *detail=_detail.stringValue;
+    [self receive:@[@{@"type":@"Typing",@"chat":jid,@"activity":@"Composing"}] account:_active];
+    CheckUI([preview.stringValue isEqual:@"Typing…"] && [_detail.stringValue isEqual:detail]);
+    [self receive:@[@{@"type":@"Typing",@"chat":jid,@"activity":@"RecordingAudio"}] account:_active];
+    CheckUI([preview.stringValue isEqual:@"Recording…"]);
+    [self receive:@[@{@"type":@"Typing",@"chat":jid}] account:_active];
+    CheckUI([preview.stringValue isEqual:original]);
+    puts("PASS background activity, progress and video skip full refresh while previews and unread updates stay live");
+}
+- (void)verifyStickerActions:(MWPickerAccount *)sibling bytes:(NSData *)data {
+    NSURL *root=[NSURL fileURLWithPath:NSTemporaryDirectory() isDirectory:YES];
+    NSURL *sticker=[root URLByAppendingPathComponent:[NSUUID.UUID.UUIDString stringByAppendingString:@".webp"]];
+    CheckUI([data writeToURL:sticker options:NSDataWritingWithoutOverwriting error:NULL]);
+    MWRow *pack=@{@"dir":@"/synthetic/pack",@"local":@YES,@"name":@"Local",@"stickers":@[sticker.path]};
+    [_store apply:@{@"type":@"Stickers",@"packs":@[pack],@"recent":@[sticker.path],@"favorites":@[sticker.path]}];
+    NSMenu *menu=[self actionsForSticker:sticker.path];
+    CheckUI(menu.numberOfItems==3 && ![self actionsForSticker:@"/synthetic/a.was"]);
+    NSMenu *packs=[menu itemAtIndex:2].submenu;
+    CheckUI([packs itemAtIndex:0].state==NSControlStateValueOn);
+    [packs performActionForItemAtIndex:0];
+    CheckUI([sibling.lastCommand[@"type"] isEqual:@"SetStickerPack"] && [sibling.lastCommand[@"member"] isEqual:@NO]);
+    [menu performActionForItemAtIndex:0];
+    CheckUI([sibling.lastCommand[@"type"] isEqual:@"ForgetSticker"]);
+    [menu performActionForItemAtIndex:1];
+    CheckUI([sibling.lastCommand[@"type"] isEqual:@"RemoveRecentSticker"]);
+    [_store apply:@{@"type":@"Stickers",@"received":@[sticker.path]}];
+    [[self actionsForSticker:sticker.path] performActionForItemAtIndex:0];
+    CheckUI([sibling.lastCommand[@"type"] isEqual:@"SaveSticker"]);
+    CheckUI([NSFileManager.defaultManager removeItemAtURL:sticker error:NULL]);
+    puts("PASS sticker picker actions, local pack membership, favorites, recent and Lottie guard");
+}
+- (void)verifyAttachmentDrafts {
+    CheckUI(_demo && !_active.engine && !_files.count && [_shownChat isEqual:@"trail@g.us"]);
+    MWAccount *primary=_active;
+    NSString *caption=_input.string.copy;
+    MWRow *message=_store.messages.lastObject;
+    NSURL *dir=[NSURL fileURLWithPath:NSTemporaryDirectory() isDirectory:YES];
+    NSURL *photo=[dir URLByAppendingPathComponent:[NSUUID.UUID.UUIDString stringByAppendingString:@".png"]];
+    NSBitmapImageRep *rep=[[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:2 pixelsHigh:2 bitsPerSample:8
+        samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:8 bitsPerPixel:32];
+    NSData *png=[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+    CheckUI([png writeToURL:photo options:NSDataWritingWithoutOverwriting error:NULL]);
+    [self action:@"reply" message:message value:nil];
+    [self attach:@[photo] documents:NO];
+    [_root layoutSubtreeIfNeeded];
+    NSView *review=_transcript.subviews.lastObject;
+    CheckUI([review.identifier isEqual:@"attachmentReview"] && NSEqualRects(review.frame,_transcript.bounds));
+    NSButton *once=nil;
+    for (NSView *v in review.subviews) if ([v.identifier isEqual:@"viewOnce"]) once=(NSButton *)v;
+    CheckUI(once && !once.hidden && !_once);
+    [NSApp sendAction:once.action to:once.target from:once];
+    CheckUI(_once);
+    [self setComposerText:@"Photo caption"];
+    [self showChat:@"maya@example.invalid" message:nil];
+    CheckUI(!_files.count && !_reply && !_once && !review.superview);
+    [self showChat:@"trail@g.us" message:nil];
+    CheckUI([_files.firstObject isEqual:photo] && [_reply[@"id"] isEqual:message[@"id"]] && _once);
+    CheckUI([_input.string isEqual:@"Photo caption"]);
+    MWPickerAccount *sibling=[MWPickerAccount new];
+    sibling.uid=@"attachment-test"; sibling.demo=YES;
+    [sibling.store apply:@{@"type":@"Link",@"state":@"Connected"}];
+    [sibling.store apply:@{@"type":@"ChatUpdated",@"item":_store.chats[_shownChat]}];
+    sibling.store.selection=_shownChat;
+    [_accounts addObject:sibling];
+    [self activate:sibling];
+    CheckUI(!_files.count && !_reply && !_once && !_input.string.length);
+    [self verifyStickerActions:sibling bytes:png];
+    [self activate:primary];
+    [_accounts removeObject:sibling];
+    CheckUI([_files.firstObject isEqual:photo] && _once && [_input.string isEqual:@"Photo caption"]);
+    [self attach:@[[NSURL fileURLWithPath:@"Tests/QR.json"]] documents:NO];
+    [self submit:nil];
+    CheckUI(_files.count==2 && _once && [_input.string isEqual:@"Photo caption"]);
+    [self escape];
+    CheckUI(!_files.count && !_once && _reply && [_input.string isEqual:@"Photo caption"]);
+    [self resetComposer]; [self setComposerText:@""];
+    [self showChat:@"maya@example.invalid" message:nil];
+    [self receive:@[@{@"type":@"SendRefused",@"chat":@"trail@g.us",@"paths":@[photo.path],
+        @"view_once":@YES,@"documents":@NO,@"text":@"Restored photo"}] account:primary];
+    CheckUI(!_files.count && !_once && !_input.string.length);
+    [self showChat:@"trail@g.us" message:nil];
+    CheckUI(_files.count==1 && [_files.firstObject.path isEqual:photo.path] && _once && [_input.string isEqual:@"Restored photo"]);
+    [self resetComposer]; [self setComposerText:caption];
+    CheckUI([[NSData dataWithContentsOfURL:photo] isEqual:png]);
+    CheckUI([NSFileManager.defaultManager removeItemAtURL:photo error:NULL]);
+    [self uploadEvent:@{@"type":@"UploadProgress",@"chat":_shownChat,@"name":@"fixture.png",@"percent":@37,@"seconds_left":@72,@"id":@321} account:_active];
+    CheckUI([_replyLabel.stringValue containsString:@"37%"] && [_replyLabel.stringValue containsString:@"1:12"]);
+    [self uploadEvent:@{@"type":@"UploadEnded",@"id":@321} account:_active];
+    CheckUI(_replyLabel.hidden);
+    puts("PASS attachment preview, drafts, replies, chat and account isolation, view-once guard, progress and refused file restoration");
+}
+- (void)verifyStartChat {
+    NSString *prior=_store.selection, *newID=@"fresh@example.invalid", *privateID=@"hidden@example.invalid";
+    [self startChat:newID name:@"Fresh"];
+    MWRow *created=_store.chats[newID];
+    CheckUI([_store.selection isEqual:newID] && [created[@"name"] isEqual:@"Fresh"] && [created[@"kind"] isEqual:@"direct"]);
+    CheckUI([created[@"last_activity"] isEqual:@0] && [created[@"unread"] isEqual:@0]);
+    [self startChat:newID name:@"Replacement"];
+    CheckUI(_store.chats[newID]==created);
+    MWRow *hidden=@{@"id":privateID,@"locked":@YES,@"name":@"Private"};
+    [_store apply:@{@"type":@"ChatUpdated",@"item":hidden}];
+    [self startChat:privateID name:@"Replacement"];
+    CheckUI(_store.chats[privateID]==hidden && [_store.selection isEqual:newID]);
+    [self openNumber:@"+1 202 555 0111"];
+    NSNumber *first=_active.pendingContactRequest;
+    [self openNumber:@"+1 202 555 0112"];
+    NSNumber *latest=_active.pendingContactRequest;
+    CheckUI(first && latest && ![first isEqual:latest]);
+    [self receive:@[@{@"type":@"ContactReady",@"request":first,@"id":@"stale@example.invalid"},
+                    @{@"type":@"ContactFailed",@"request":first,@"error":@"Stale lookup"}] account:_active];
+    CheckUI([_active.pendingContactRequest isEqual:latest] && !_store.chats[@"stale@example.invalid"]);
+    CheckUI(![_noticeText.stringValue isEqual:@"Stale lookup"] && [_store.selection isEqual:newID]);
+    NSString *resolved=@"resolved@example.invalid";
+    [self receive:@[@{@"type":@"ContactReady",@"request":latest,@"id":resolved,@"name":@"Resolved"}] account:_active];
+    CheckUI(!_active.pendingContactRequest && [_store.selection isEqual:resolved]);
+    _active.pendingMessage=@"missing";
+    [self receive:@[@{@"type":@"HistoryUnavailable",@"chat":newID}] account:_active];
+    CheckUI(_active.pendingMessage);
+    [self receive:@[@{@"type":@"HistoryUnavailable",@"chat":resolved}] account:_active];
+    CheckUI(!_active.pendingMessage);
+    [self openNumber:@"+1 202 555 0113"];
+    NSNumber *cancelled=_active.pendingContactRequest;
+    [self showChat:prior message:nil];
+    [self receive:@[@{@"type":@"ContactReady",@"request":cancelled,@"id":newID}] account:_active];
+    CheckUI([_store.selection isEqual:prior] && !_active.pendingContactRequest);
+    puts("PASS immediate new chat, existing and locked rows, contact lookup ordering and unavailable history");
+}
+- (void)exerciseContactNames {
+    NSString *draft=_input.string.copy;
+    NSArray *beforeNames=[_transcript valueForKey:@"entries"];
+    NSUInteger maya=[[_store.messages valueForKey:@"sender"] indexOfObject:@"maya@example.invalid"];
+    CheckUI(maya!=NSNotFound && beforeNames.count==_store.messages.count);
+    NSArray *snapshot=_store.messages;
+    [self receive:@[@{@"type":@"Contacts",@"items":@[@{@"id":@"maya@example.invalid",@"full_name":@"מאיה כהן"}]}] account:_active];
+    NSArray *afterNames=[_transcript valueForKey:@"entries"];
+    CheckUI([_store.messages isEqual:snapshot] && beforeNames.firstObject==afterNames.firstObject);
+    CheckUI([[afterNames[maya] valueForKey:@"senderTitle"] isEqual:@"מאיה כהן"]);
+    CheckUI([draft isEqual:_input.string]);
+    [self receive:@[@{@"type":@"Contacts",@"items":@[@{@"id":@"maya@example.invalid",@"full_name":@"Maya Chen"}]}] account:_active];
+    puts("PASS delayed group contact names, stable unrelated messages and unchanged draft");
+}
+- (void)exercise {
+    CheckUI(_demo && !_active.engine);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 16*NSEC_PER_SEC),dispatch_get_main_queue(),^{ fprintf(stderr,"Timed out testing the offline window\n"); exit(2); });
+    dispatch_async(dispatch_get_main_queue(),^{
+        CheckUI(self->_rows.count>=10);
+        CheckUI(self->_store.messages.count==8);
+        [self exerciseContactNames];
+        CheckUI(self->_cover.hidden && self->_empty.hidden);
+        verifySounds(self,self->_active);
+        verifySharedWindow(self->_active);
+        [self->_root layoutSubtreeIfNeeded];
+        [self exerciseBackgroundEvents];
+        [self->_transcript scrollToBottom];
+        snapshot(self->_root,@"Chats.png");
+        CheckUI(self->_table.numberOfRows>=10 && NSWidth(self->_transcript.frame)>420);
+        MWRow *message=self->_store.messages.lastObject;
+        [self action:@"reply" message:message value:nil];
+        [self setComposerText:@"I’ll pack the *map*"];
+        [self->_window setContentSize:NSMakeSize(886,596)];
+        self->_window.appearance=[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+        [self render]; snapshot(self->_root,@"Reply.png");
+        CheckUI(!self->_send.hidden && !self->_replyLabel.hidden && self->_record.hidden);
+        [self submit:nil];
+        dispatch_async(dispatch_get_main_queue(),^{
+            MWRow *reply=self->_store.messages.lastObject;
+            CheckUI([reply[@"quoted"][@"id"] isEqual:message[@"id"]]);
+            [self action:@"react" message:reply value:@"👏"];
+            [self action:@"star" message:reply value:@YES];
+            [self action:@"older" message:reply value:nil];
+            dispatch_async(dispatch_get_main_queue(),^{
+                MWRow *updated=self->_store.messages.lastObject;
+                CheckUI([updated[@"starred"] boolValue] && [updated[@"reactions"] count]);
+                CheckUI(self->_store.messages.count>20);
+                [self filter:@"Groups"]; CheckUI(self->_rows.count>=2);
+                [self setComposerText:@"Draft for this chat"]; [self saveDraft];
+                [self showChat:@"maya@example.invalid" message:nil];
+                CheckUI(!self->_input.string.length);
+                [self showChat:@"trail@g.us" message:nil]; CheckUI([self->_input.string isEqual:@"Draft for this chat"]);
+                [self filter:@"All"];
+                self->_search.stringValue=@"coffee";
+                [self controlTextDidChange:[NSNotification notificationWithName:NSControlTextDidChangeNotification object:self->_search]];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,400*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+                    CheckUI(self->_store.hits.count);
+                    [self filter:@"All"];
+                    [self setComposerText:@"Next draft"];
+                    [self receive:@[@{@"type":@"SendRefused",@"chat":@"trail@g.us",@"text":@"Unsent"}] account:self->_active];
+                    CheckUI([self->_input.string isEqual:@"Unsent\nNext draft"]);
+                    self->_olderPending=YES;
+                    [self receive:@[@{@"type":@"OlderFetched",@"chat":@"trail@g.us",@"silent":@YES},
+                                    @{@"type":@"OlderFetched",@"chat":@"other",@"silent":@NO}] account:self->_active];
+                    CheckUI(self->_olderPending);
+                    [self receive:@[@{@"type":@"OlderFetched",@"chat":@"trail@g.us",@"silent":@NO}] account:self->_active];
+                    CheckUI(!self->_olderPending);
+                    [self verifyAttachmentDrafts];
+                    [self verifyStartChat];
+                    [self exerciseMutedGroups];
+                    // Stale forwarding and receipt responses must never open a sheet.
+                    self->_forwardIDs=@[@"old"];
+                    [self chooseRecipients:@{@"from_chat":@"other", @"messages":@[@"old"],@"limit":@5}];
+                    CheckUI(!self->_window.attachedSheet);
+                    self->_receiptText=[NSTextView new]; self->_receiptID=@"old";
+                    [self receipts:@{@"chat":@"other",@"message":@"old",@"recipients":@[]}];
+                    CheckUI(!self->_receiptText.string.length);
+                    [self receipts:@{@"chat":@"trail@g.us",@"message":@"old",@"recipients":@[@{@"id":@"other",@"read_at":@100}]}];
+                    CheckUI([self->_receiptText.string containsString:@"Read"]);
+                    [self lock:nil];
+                    CheckUI(!self->_forwardIDs && !self->_receiptText);
+                    CheckUI(!self->_cover.hidden && self->_sidebar.hidden && self->_conversation.hidden);
+                    self->_locked=NO;
+                    [self->_store apply:@{@"type":@"Link",@"state":@"Unlinked"}];
+                    [self render]; CheckUI(!self->_cover.hidden);
+                    [self receive:@[@{@"type":@"Link",@"state":@"Unlinked",@"pairing_phone":@"12025550123"}] account:self->_active];
+                    CheckUI([[(NSTextField *)self->_cover.subviews[1] stringValue] containsString:@"Requesting"]);
+                    [self receive:@[@{@"type":@"Link",@"state":@"Unlinked",@"pair_code":@"TEST1234"}] account:self->_active];
+                    CheckUI(!self->_cover.subviews[3].hidden && self->_cover.subviews[4].hidden);
+                    [self receive:@[@{@"type":@"Error",@"item":@"Pairing failed"},
+                                    @{@"type":@"Link",@"state":@"Unlinked"}] account:self->_active];
+                    CheckUI(!self->_notice.hidden && [self->_noticeText.stringValue isEqual:@"Pairing failed"]);
+                    self->_notice.hidden=YES;
+                    NSData *fixture=[NSData dataWithContentsOfFile:@"Tests/QR.json"];
+                    CheckUI(fixture);
+                    NSArray *modules=[NSJSONSerialization JSONObjectWithData:fixture options:0 error:NULL];
+                    CheckUI(modules.count>=21);
+                    [self->_store apply:@{@"type":@"Link",@"state":@"Unlinked",@"modules":modules}];
+                    [self render]; snapshot(self->_root,@"Pairing.png");
+                    CheckUI(!self->_cover.hidden && !self->_store.chats.count);
+                    CheckUI([[self->_cover.subviews.firstObject.subviews.firstObject accessibilityLabel] isEqual:@"WhatsApp pairing QR code"]);
+                    verifyQR(self->_cover.subviews.firstObject.subviews.firstObject, modules);
+                    puts("PASS window, layout, replies, drafts, reactions, stars, filtering, pagination, search, stale responses, receipts, locking and pairing with or without a QR code");
+                    exit(0);
+                });
+            });
+        });
+    });
+}
+@end

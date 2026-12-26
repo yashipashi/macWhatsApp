@@ -1,0 +1,34 @@
+build/
+.DS_Store
+*.app/
+Benchmarks/sidebar-bench.*/
+.signing-identity
+.signing-identity.*
+
+# Local credentials and signing material
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*.pfx
+*.cer
+*.keychain*
+*.mobileprovision
+*.provisionprofile
+
+# Account data, local Messages history and device backups
+Accounts/
+Attachments/
+MobileSync/
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.log
+*.ips
+*.crash
+*.dSYM/
+__pycache__/

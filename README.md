@@ -1,0 +1,220 @@
+# macWhatsApp
+
+An Objective-C and AppKit desktop client using the Rust worker from [ZapFast 0.23.0-beta.1](https://github.com/crmne/zapfast/tree/5898fb895b849b1c32a4c70f392da42453eb0e40). The two app targets have different bundle IDs. The demo works with synthetic messages. The live client is packaged separately and requires a WhatsApp link.
+
+**0.1.3 build 16 for Apple silicon, macOS 14 or later.** The mixed timeline now displays local Messages media and automatically links additional matching addresses. Existing connections and manual choices are preserved. Preview tests use synthetic conversations and media. Live message exchange and calls still need verification. See [Feature coverage and open work](Docs/Parity.md).
+
+This repository contains source code. [Build the offline demo](#try-the-offline-demo) to explore the interface with sample data or [build the live client](#build-the-live-client) to link an account.
+
+## Update an existing installation
+
+Finish calls and uploads, and save any unsent attachments. Quit macWhatsApp with ⌘Q. Closing the window keeps the old process running. Replace the entire **macWhatsApp.app** bundle and open the new copy. The bundle ID and account folders are unchanged. Keep the existing account directory in place. A new development signature may trigger a Keychain prompt. Verify the build’s identity before deciding.
+
+**Install this update manually.** Automatic updates are inactive until a publisher configures a signed release feed for macWhatsApp. This app cannot install ZapFast releases.
+
+## Muted Groups
+
+The **Muted Groups** pin collects muted groups in the main Chats list. Select it to see the groups, then use the back arrow or Escape to return. Opening the pin leaves the current conversation and its read state alone. The badge totals unread messages in those groups. Above 99, hover for the full count. Individually pinned groups stay pinned. Archived and locked groups remain in their own lists. Muted direct conversations stay in Chats.
+
+Right-click a muted group and choose **Keep in Chats** to make an exception on this Mac. Choose **Move to Muted Groups** to undo it. The sidebar options menu under **Muted Groups** lets you turn the collection off for this account. Unmuting a group or letting a timed mute expire brings it back to Chats. These display preferences leave WhatsApp mute settings and notification badges unchanged. Search and the Groups, Favorites and Unread filters include eligible conversations independently of the pin.
+
+## Messages and WhatsApp in one timeline
+
+1. Choose **File → Messages History… → Connect**. macWhatsApp looks for `~/Library/Messages/chat.db` on this Mac automatically. Leave **Use Contacts** checked to match other addresses on the same contact card. Use **Choose Folder…** for a local copy or **Choose Again…** if macOS requires a folder selection. Press ⇧⌘G to enter a hidden folder path in the picker.
+2. If prompted, decide whether to allow Contacts. Without it the app can match complete telephone numbers. If macOS protects the folder, you can select a readable copy instead. Full Disk Access grants access far beyond Messages and is never changed by the app.
+3. Open a one-to-one WhatsApp conversation. Each change of service gets a centered label and time. A message tie keeps all rows, placing WhatsApp rows first and then Apple rows in the database’s order. The **WhatsApp** composer always sends through WhatsApp.
+4. **Automatically link additional matching addresses** defaults to on for new and existing connections. With Contacts enabled, unique full names and matching local numbers can link other numbers and email addresses on a single card. Shared or conflicting addresses remain suggestions. Use **Chats → Messages Addresses…** to verify or correct links. Check or uncheck addresses, then choose **Save**. Your changes take precedence over automatic pairing. Turn off additional pairing in **File → Messages History…** to keep only the original number and verified card matches plus your manual choices. A WhatsApp privacy ID is never treated as a phone number.
+5. **File → Messages History… → Apply & Refresh** refreshes the links and Contacts preference. **Disconnect** clears this account’s folder and address choices. Both original archives stay intact.
+
+This view reads only messages present on the Mac. It leaves groups, the sidebar, WhatsApp exports and server-side search alone. The selected chat checks for local changes every five seconds while active. History pages use separate cursors for each source. Apple rows support selection, copying and links, including mixed right-to-left logs. The timeline shows local photos and videos, plays audio and voice notes, and previews documents with Quick Look. Open shared locations in Maps from a pin card or Maps link. For missing media, open Messages to download the original and return to the conversation. Only local files in the connected Messages folder’s Attachments tree are eligible. macWhatsApp never requests Apple attachments from WhatsApp or copies them to its archive. Unsupported message bodies can display an unavailable placeholder. The Mac’s Messages database schema can change with OS updates. macWhatsApp never sends read receipts, edits or deletions to Apple. A user who copies text can still paste it into a message.
+
+## Fonts and appearance
+
+The composer grows with the draft up to 132 points. It scrolls internally only when more space is needed.
+
+Open **Settings → Fonts** (⌘, then Fonts). Use **Select…** beside Chat list, Message or Code to choose any installed family, face and size from 10 to 32 pt. The message font also applies to the composer. **Menlo Regular 18** and **Cascadia Mono 18** each apply the regular face at 18 pt to all three roles. The Cascadia preset appears when the font is installed. Each **Reset** restores the system choice for one role. The default list uses system typography, messages use the macOS body style, and code uses the system monospaced face. Changes stay local to the app. They do not change sent text or copied logs.
+
+macWhatsApp follows the Mac’s appearance by default. Use the half-filled circle above Search or the **View** menu to choose **Follow system**, **Light** or **Dark**. Press ⇧⌘D to switch between light and dark manually. Choose **Follow system** to resume automatic changes. **Settings → General** also offers accent and background colors. Controls and timestamps keep system fonts.
+
+Pinned chats appear above the conversation list. The filter button next to Appearance opens chat filters, calls, updates, communities, archives and account controls. Click the name at the top of the conversation for chat actions. The empty message field says **WhatsApp**. After you attach a file it prompts for a caption.
+
+Centered timestamps separate days and gaps of an hour or more. Hover over a bubble to see its individual send time. A pointing hand identifies clickable links, including wrapped URLs and web preview cards. The last outgoing bubble in a group shows the delivery state underneath. **Read** includes the read time only when WhatsApp supplies one. Open the message’s info panel for receipt details.
+
+## Import older WhatsApp history from an iPhone
+
+The first time each linked account connects in this version, macWhatsApp offers an import. **Not Now** leaves your history untouched. Reopen it with **Settings → Data → Import from iPhone…** or **File → Import History from iPhone…**.
+
+1. Connect one iPhone by USB, unlock it and approve **Trust** if prompted. **Check iPhone** reads its identity and checks available Mac storage. This step does not start a transfer.
+2. Check the temporary storage limit, then choose **Scan iPhone**. The iPhone sends a full backup stream. The receiver saves the WhatsApp chat database, its transaction log when available, account preferences and the backup index and status. Other app files are discarded as they arrive. The index may include other apps’ file names. The scan requires no advance allocation of the phone’s occupied capacity. It stops if it reaches the limit or the Mac runs low on space.
+3. Enter your local backup password if asked. macWhatsApp keeps encryption settings unchanged. Temporary data can include unencrypted content. The password is used locally to read one snapshot. It is never passed to the USB helper.
+4. If missing media are available, review the estimated size. **Review Messages Only** skips the second transfer. **Get Attachments** reads another full stream from the same iPhone, retaining the requested WhatsApp attachments plus fresh chat and index files. Both passes can take a long time. Keep the phone connected until the scan finishes. A fresh snapshot may require the backup password again. When size information is missing, the app shows the limit and says the size is unknown.
+5. Review the messages, attachments, estimated final storage and remaining space needed. Confirm the linked number if the backup did not identify it. **Import History** merges missing records in batches. **Stop** keeps completed batches. A retry skips existing records and can fill gaps in local media. The app keeps a 1 GiB working margin. It releases temporary media after the last use of each file to avoid storing two full media collections.
+
+To check a failing transfer, use **Check iPhone → Test USB**. This starts a real backup and stops after a short sample (about 64 MiB). It preserves the phone’s existing encryption settings, never opens chats, and deletes the test folder. The test checks that streaming starts. It cannot establish that the entire history can be imported. If it fails, note the step and numeric USB code shown in the dialog. **Check iPhone** checks the connection again before a new transfer.
+
+**Choose Finder Backup…** lets you select a completed local backup folder containing Manifest.db, including one on another drive. In Finder, select the iPhone, choose **Manage Backups**, then Control-click a backup and choose **Show in Finder**. Existing Finder backups stay read-only. iCloud backups cannot be opened here.
+
+Direct USB import uses Homebrew libimobiledevice and libplist. The Apple silicon package looks for the Homebrew tools and libraries under /opt/homebrew. Source builds can also use /usr/local. Install these dependencies before building to include the USB helper. Without the helper you can still import a Finder backup. The app removes temporary snapshots and working copies after completion or cancellation and reclaims abandoned sessions at the next live launch.
+
+The importer supports common text, photo, video, audio, document and sticker records with stable message IDs. It skips detected locked or hidden conversations, deletion markers, view-once and expiring records, and unsupported types. iOS and WhatsApp formats vary. Some records, metadata and attachments can be missing. Messages are stored in the linked account’s encrypted archive. Imported attachment files are separate, local media cache files. Clearing the cache may require another import to recover them.
+
+New messages keep arriving over WhatsApp while the app is running and linked. Earlier history is requested in the background when the phone is available, subject to WhatsApp’s limits. **Load older history in the background** controls those extra requests only. A backup import is a one-time local merge. It does not send old messages to contacts or restore them onto the iPhone.
+
+The automated import tests use generated backups and a simulated USB connection. Check compatibility on a real device before depending on the imported history.
+
+## Preview a video, photo or document
+
+Click a downloaded video above the playback strip, a photo or a document to open macOS Quick Look. The bottom of the video still provides inline playback controls. To preview from the keyboard, select the message in the transcript and press Space. Use Left and Right to move between downloaded photos and videos in the current chat. Escape returns to the conversation. With several messages selected, the preview only includes the selected attachments.
+
+Build 4 also sizes video posters and players to match ZapFast. A 1080 × 1920 video has a 234 × 416 point frame when there is enough room. Smaller chat windows scale the frame down.
+
+## What changed in 0.1.2
+
+- Choose **Settings → General → Language** to follow macOS or pick one of 20 languages. Hebrew and Arabic use right-to-left layouts. Some labels fall back to English.
+- Open **Settings → General → Advanced** for the app password, inactivity lock and a separate code for locked chats. Customize the wallpaper and notification sounds in Settings.
+- Choose **+** and attach a photo. Use **Edit picture** to crop, rotate, draw, highlight, add arrows or rectangles and pixelate areas. **Keep changes** stages a copy for review. Send separately. The original file stays intact.
+- In **+ → Stickers**, search stickers or choose **Make sticker from photo** to crop, adjust transparency and add emoji tags. Hover over an animated WebP, GIF or supported Lottie sticker to play it in the transcript. Reduce Motion keeps a still preview. Lottie `.was` files are preview-only.
+- Visible attachments and one small nearby photo, video or sticker can download automatically by default. See [Data and permissions](#data-and-permissions) for limits and how to opt out. Failed downloads can be retried from the message.
+- Group video uses a resizable grid of participant feeds. Press ⌘/ for keyboard shortcuts and ⇧⌘L to lock.
+
+## Copy a conversation
+
+Drag from the text in one bubble into another. Either direction works. For complete messages, click one message margin and Shift-click a second, or ⌘-click individual messages. Press ⌘C, then ⌘V in the destination. The selection is copied in chat order. A single text selection stays plain. Multi-message copies use the local timestamp and sender for each row. Here is a synthetic example.
+
+```text
+[9:08, 8/18/2026] Jamie: (replying to Noa: "Plan") Hello @Noa
+שלום (🧡 Noa)
+[9:09, 8/18/2026] Noa: Line one
+שורה שנייה
+```
+
+In the native composer, Hebrew log rows align on the right. Each bracketed timestamp keeps its left-to-right order with the time before the date. The composer applies this layout without inserting invisible direction markers into the text. Other apps control how they display plain text.
+
+Copied logs can contain sender names, dates, quoted text and reactions. Check the pasted text before sharing. The composer does not send on paste.
+
+## Start the live client
+
+The live build produces **build/macWhatsApp.app**. Quit the demo if it is open, then open **macWhatsApp.app** in Finder. To keep it at a stable path, copy it to Applications before first launch. Keep the app bundle intact, including its XPCServices folder. On first launch without a linked account, the window should show **Link this Mac**. Follow the account safety and linking notes below.
+
+The demo and the explicit live preview are ad hoc signed for development. Normal builds use the local signing configuration below. If macOS prevents a downloaded app from opening, use the source build instructions below. No security settings need to be changed.
+
+![AppKit window with a synthetic group chat, a poll and a reply](Docs/Chats.png)
+
+## Local development signatures
+
+The hardened app links Rust statically. Signed builds use a separate hardened **MWArchiveReader** for opening existing encrypted archives. Both processes check each other’s signing certificate and identifier. The service has its own version and only reads one fixed Keychain service. The signing step caches the verified signed reader separately from the app version. Build 13 sets the [XPC login session option](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingXPCServices.html) so the reader can use the login Keychain. Before and after moving the signed preview, the script checks that the app and reader report the same security session. This test never requests the archive key. The first real launch still needs to verify access.
+
+macOS may ask for initial approval for **MWArchiveReader**, and again if the reader or certificate changes. Only approve a request for the expected component when opening a build you trust. Never put a password in a terminal command or chat. The local certificate alone was insufficient to prevent repeated prompts from the changing app executable. A self-signed build can have no Apple Team ID. Keychain can then distinguish builds by their executable hashes. To inspect a signed copy without opening the archive, run `bash Bridge/signing.sh report build/Signed-0.1.3-16/macWhatsApp.app`.
+
+For successive builds, prefer a consistent Apple Development or Developer ID Application identity if one is available. In your Mac’s Terminal, `security find-identity -v -p codesigning` lists usable identities. Choose the appropriate public certificate fingerprint for `MW_SIGN_IDENTITY` below. Changing signers can require approval again. Keep the archive entry and its access controls intact.
+
+To use an existing local code signing identity named **macWhatsApp Local Development** in the login Keychain, run `make configure-signing` from the project directory. To select another identity, supply its public certificate fingerprint in `MW_SIGN_IDENTITY` for that command. Two separate probe executables must pass signature and designated requirement checks before the script records the public fingerprint in the ignored file `.signing-identity`. The private key stays in Keychain.
+
+For subsequent builds on this Mac, quit the app and double-click **Build.command**. It checks the configured certificate before building, verifies the app and its bundled components, then launches the app. A missing or unusable pinned identity stops the build. A fresh checkout without a pin uses an ad hoc signature with a warning. The build scripts leave the archive key and its access permissions alone.
+
+Use `make preview verify-preview` only for an explicit ad hoc build in `build/Preview-0.1.3-16/`. This keeps the normal signing configuration and bundle separate. The preview uses the same account and settings as the regular app. Quit the other copy first. The Keychain prompt can recur on every ad hoc build.
+
+If the local build environment cannot use the login Keychain, run **SignPreview.command** in your Mac’s login session after the preview checks pass. It verifies the preview, tests the configured identity on two different executables, then signs a separate copy in `build/Signed-0.1.3-16/`. It reveals that copy in Finder. Quit the preview before opening the signed copy. Subsequent normal builds need the same certificate. Never enter your Keychain password in a script or chat.
+
+## Try the offline demo
+
+The offline demo runs on an Apple silicon Mac with macOS 14 or later. It is an ad hoc signed development build with synthetic conversations and no WhatsApp worker or credentials. The chat history resets when you quit. Appearance preferences can persist.
+
+To build the demo from the included source on your Mac, use Xcode with its command-line tools and Python 3 for the language resources. In Terminal, change to the directory that contains this README and run
+
+```sh
+make demo
+open build/macWhatsApp-Demo.app
+```
+
+If macOS blocks the downloaded app, build the demo locally from the source you reviewed. The package has no Developer ID signature or notarization.
+
+Try voting in **Weekend Hikes** or searching for **coffee**. Use a message’s ellipsis to reply, react, star or forward. Command-click or Shift-click the margins of messages to select several. Right-click a chat for organization, group and audio controls. Clicking **+** by the composer opens the sharing menu. Some actions require a live account.
+
+## Keyboard shortcuts
+
+| Shortcut | Action |
+| --- | --- |
+| ⌘/ | Show shortcuts |
+| ⌘K or ⇧⌘F / ⌘F | Search chats / find in the current chat |
+| ↑ or ↓ then Return in search | Choose and open a result |
+| ⌘N / ⌘U | New conversation / sharing menu |
+| ⌘L / ⌃2 | Focus the composer / message list |
+| ⌥↑ or ⌥↓, also ⇧⌘[ or ⇧⌘] | Previous or next chat |
+| ⌘1 through ⌘9 | Select a chat by its position |
+| ⇧⌘1 through ⇧⌘4 | Chats, calls, updates or communities |
+| ⇧⌘A | Switch linked account |
+| ⌘E / ⌘B | Archive or unarchive the open chat / toggle the chat list |
+| ⌘+ or ⌘= / ⌘− / ⌘0 | Zoom in / zoom out / reset (80–150%) |
+| R or Return, E, F, C, G in the message list | Reply, react, forward, copy or go to the quoted message |
+| Delete / ⇧Delete in the message list | Delete for me / delete for everyone when available |
+| ⇧F10 | Open the focused message or text menu |
+| Return / ⇧Return or ⌥Return in the composer | Send / insert a line break |
+| ↑ in an empty composer | Edit the last eligible outgoing text |
+| Page Up / Page Down | Scroll history from the composer |
+| Home / End in an empty composer | Move to the beginning / end of the loaded history |
+| ⌘B / ⌘I with selected composer text | Apply bold / italic markers |
+| ⇧⌘G / ⇧⌘S | Quote or strike through the selection |
+| ⇧⌘E / ⇧⌘M | Inline code or a code block |
+| ⌃. or Control and semicolon / ⇧Insert | Emoji picker / paste |
+| ⇧⌘V or ⌥⇧⌘V | Paste as plain text |
+| ⌘, / ⇧⌘L | Settings / lock |
+| ⌘W / ⌘Q | Close window / quit |
+
+## Build the live client
+
+Use macOS 14 or newer with Xcode, Python 3, Git, [rustup](https://rustup.rs/), CMake, Perl and access to GitHub and crates.io. The upstream toolchain file pins Rust 1.100.1. The first build also compiles native dependencies including the bundled OpenSSL. The pinned upstream source is included. Its external dependencies must be available to Cargo.
+
+Run `make fetch` to download the locked dependencies for this Mac before compiling. The live build commands resolve Cargo and rustc together. They reuse the workspace cache at `../work/cargo` when already populated, respecting an explicit `CARGO_HOME`.
+
+Double-click **Build.command** to build and open the live client, or use
+
+```sh
+make check-live
+open build/macWhatsApp.app
+```
+
+`make check-live` runs the bridge tests against the actual ZapFast crate before making and verifying the release app. To stage a separate bundle under `build/Update-0.1.3-16/`, run `MW_STAGE_UPDATE=1 make app verify-live`. `make app` builds just the live target. A dependency failure stops the build. The scripts never silently substitute the demo. To exercise the finished binary without connecting, use `open -n build/macWhatsApp.app --args --demo` when no live instance is running.
+
+**Before linking**, read [ZapFast’s account safety notice](https://zapfast.rocks/what-is-zapfast/#account-safety). This client is unofficial and unaffiliated with WhatsApp or Meta. Using an unofficial client can put the account at risk of restriction. To link, open WhatsApp on your phone, choose **Linked Devices → Link a Device** and scan the QR code in the live window. The phone-number option displays a pairing code. Keep both codes private. The demo cannot be linked.
+
+## Data and permissions
+
+- Each live account gets a UUID directory under `~/Library/Application Support/org.macWhatsApp.native/Accounts/`. The bridge starts the worker in that account’s private state and cache folders. No existing ZapFast account is imported.
+- The worker uses ZapFast’s SQLCipher message archive with a separate Keychain service, `org.macWhatsApp.native.archive`. The protocol session, media, exported files and app preferences are separate. Treat all these files as private. A local window lock controls access through the app.
+- Locking uses macOS device-owner authentication by default. You can set an app password and choose automatic locking after 1, 15 or 60 minutes of inactivity. A separate optional chat code protects the locked folder on this Mac. Without that code the folder uses the app password or macOS authentication. Both secrets require at least six characters. There is no recovery option.
+- Notifications and opening at login are opt-in. Message alerts skip archived, muted and locked chats and messages older than a minute. Closing the live window leaves the menu bar app running. Switching accounts or locking while in a call requests microphone mute, speaker mute and camera shutdown. Quitting leaves the device linked.
+- **Scrolling** prepares row heights and links in the direction of travel. Pure history prepends are measured in short passes. The viewport follows the last visible position even if you keep scrolling while the page loads. Two background workers share a thumbnail cache with a 48 MiB cost target. They prepare up to three previews within the next 20 rows from local files or embedded posters. Video rows start with a still. Click **Play** for native inline controls, click the upper picture for Quick Look, or select a video and press Space. Looping GIFs still respond to hover.
+- **Settings → Data** controls automatic media downloads per account. The default is on unless you already disabled it. In the focused, connected conversation the app requests up to two transfers at once for visible images, audio, videos and documents. Small photos, videos and stickers can start while you scroll. Larger files, audio, documents and files of unknown size wait for the visible rows to settle. When both transfer slots are free, the app can fetch one photo, video or sticker up to 5 MiB from the next eight rows in the direction of scrolling. Turning this option off stops all offscreen downloads. Eligible visible stickers can still load with this option off. The automatic limit is 64 MiB per file, including files of unknown size during transfer. Manual downloads can exceed that limit. Automatic requests skip archived, locked or left chats, blocked contacts and view-once media. Background requests for older history are on by default. An explicit opt-out in Settings is preserved.
+- Staged attachments stay with their conversation while you switch chats during a session. Quitting discards unsent attachment selections. Custom sounds are copied to `~/Library/Sounds/` and can remain there after account removal.
+- The camera and microphone are used for actions such as calls and recording. GIF lookup requires a GIPHY key and sends queries to GIPHY. Proxy selection applies to the session and calls can bypass it.
+- Unlinking can clear local history. Removing an account requests deletion of its local state and cache after the worker acknowledges removal. Copies outside the cache can remain. Check the linked-device list on your phone to confirm revocation.
+
+## Tests and performance
+
+Run `make phone-test` for the synthetic USB, encrypted and plain backup, chat parser, import and AppKit confirmation checks. The archive merge and rollback tests run in `make check-live`.
+
+| Command | Scope |
+| --- | --- |
+| `make test` | Demo build, live Objective-C syntax check and offline tests of the window, store, transcript, composer, group call grid, media, editing, animation and localization |
+| `MW_TEST_IMAGES=1 make test` | Also saves offscreen window snapshots under `build/` using synthetic data |
+| `make bridge-test` | Locked offline Rust harness, C ABI round trip and native link check. Requires Python 3 and cached test dependencies. On a new networked machine, run `python3 Tests/check_bridge.py --fetch` first. |
+| `make messages-test session-test` | Fixture Messages stores, Contacts matching, read-only mixed timelines, pagination and cancellation |
+| `make reader-test signing-test` | Archive reader protocol, failure paths, package checks and stable binary comparison using synthetic data |
+| `make check-live` | Selected Rust tests against the pinned crate, release build and `make verify-live` without authenticating an account |
+| `make verify-live` | Checks the configured signature and the linked Rust archive, Hebrew log text and alignment, lock verification, update guards, Opus decoding and synthetic animation |
+| `./Benchmarks/compare-cpu.sh` | Compares AppKit with the pinned egui library after the debug dependencies have built |
+| `Benchmarks/scroll-transcript.sh` | [Transcript scroll and pagination benchmarks](Benchmarks/TranscriptScroll.md) using synthetic chat and media fixtures |
+| `make benchmark` | Optimized AppKit and SwiftUI sidebar measurements using the same synthetic data |
+
+See the [benchmark notes](Benchmarks/README.md) and the [CPU scrolling comparison](Benchmarks/ScrollCPU.md) for methodology and limitations. Swift appears only in the AppKit and SwiftUI comparison. The native window test uses an unbundled executable with a prohibited activation policy and a separate run loop. Normal apps should launch from Finder or through `open`.
+
+## Source map
+
+- `Sources/MWApp.m`, `MWDesktop.m` and `MWPreferences.m` own account routing, windows, menus and settings. `MWAdvanced.m` manages local locks and update controls. `MWLocalization.m` loads resources generated by `Bridge/localizations.py`.
+- `MWStore.m` holds per-account state, sorted lists, search results and transcript pages. `MWViews.m`, `MWTranscript.m` and `MWFormatting.m` handle drawing, selection and text.
+- `MWCopy.m` resolves names and passes a message snapshot to `Bridge/mac_copy.rs`. The live client uses ZapFast’s own transcript row, date and markup code. The standalone demo has an Objective-C formatter. `MWVisibleMedia.m` handles visible attachment requests and recovery of missing cache files.
+- `MWComposer.m`, `MWActions.m`, `MWDetails.m`, `MWShared.m` and `MWActivity.m` implement composition, chat and message commands, receipts, calls and updates. `MWMediaEditor.m` handles photo markup and sticker crops. `MWAnimated.m` manages bounded decoding and playback.
+- `MWEngine.m` serializes calls to [the Rust bridge](Bridge/contract.md). `MWDemo.m` supplies responses in offline mode.
+- `Bridge/prepare.sh` checks the archive SHA-256, extracts to `build/zapfast-main`, prepares the Rust library for static linking, enables panic unwinding, namespaces the archive service and adds private adapters for worker events, transcript formatting, animations, local authentication and signed updates. The Rust worker signals each account’s serial dispatch queue when results arrive. The upstream implementation still depends on egui types. AppKit handles the visible interface.
+- `Vendor/zapfast-5898fb8.zip` is the original GitHub source archive at commit `5898fb895b849b1c32a4c70f392da42453eb0e40`. ZapFast is MIT licensed. See [the upstream license](Vendor/ZapFast-LICENSE) and the third-party notices in that archive. The test-only QR encoder is the original [qrcode 0.14.1 crate](https://crates.io/crates/qrcode/0.14.1) including its license.
