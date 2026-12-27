@@ -139,7 +139,8 @@
     NSMenu *format=section(MWL(@"Format"));
     [MWInput addFormatsToMenu:format target:self];
     NSMenu *chats=section(MWL(@"Chats"));
-    if (!_demo) [chats addItemWithTitle:@"Messages Addresses…" action:@selector(messagesAddresses:) keyEquivalent:@""].target=self;
+    if (!_demo) [chats addItemWithTitle:MWL(@"Jump to Year…") action:@selector(jumpYear:) keyEquivalent:@"j"].target=self;
+    if (!_demo) [chats addItemWithTitle:@"Link Histories…" action:@selector(messagesAddresses:) keyEquivalent:@""].target=self;
     [chats addItemWithTitle:MWL(@"Next Account") action:@selector(switchNext:) keyEquivalent:@"A"].target=self;
     for (NSInteger i=0;i<9;i++) {
         NSMenuItem *item=[chats addItemWithTitle:[NSString stringWithFormat:@"%@ %ld",MWL(@"Chat"),i+1] action:@selector(pickRow:) keyEquivalent:@(i+1).stringValue];
@@ -187,8 +188,9 @@
     }
     if (item.action==@selector(settings:) || item.action==@selector(switchNext:)) return YES;
     if (!_cover.hidden || !_window.keyWindow) return NO;
+    if (item.action==@selector(jumpYear:)) return _transcript.hasHistoryRange && !_window.attachedSheet;
     if (item.action==@selector(messagesHistory:)) return !_demo && _active.uid.length && !_window.attachedSheet;
-    if (item.action==@selector(messagesAddresses:)) return !_demo && _store.selection && [_store.chats[_store.selection][@"kind"] isEqual:@"direct"] && !_window.attachedSheet;
+    if (item.action==@selector(messagesAddresses:)) return [self canReviewHistories];
     if (item.action==@selector(call:)) return _store.selection && _video.enabled;
     if (item.action==@selector(importPhone:)) return !_demo && !_phoneImport && [_store.me[@"id"] hasSuffix:@"@s.whatsapp.net"];
     if (item.action==@selector(toggleSidebar:)) return _store.selection && !(_window.firstResponder==_input && _input.selectedRange.length);
@@ -198,6 +200,7 @@
     if (item.action==@selector(pickRow:)) return item.tag>=0 && item.tag<_rows.count;
     return YES;
 }
+- (void)jumpYear:(id)sender { if (!_locked && _cover.hidden) [_transcript showYearDial]; }
 - (void)focusInput:(id)sender { if (!_locked && _input.editable) [_window makeFirstResponder:_input]; }
 - (void)focusHistory:(id)sender { if (!_locked) [_transcript focusMessages]; }
 - (void)jumpSection:(NSMenuItem *)item { if (!_locked && item.tag>=0 && item.tag<_nav.count) [self navigate:_nav[item.tag]]; }
@@ -232,7 +235,7 @@
     if (_locked) return;
     NSAlert *alert=[NSAlert new]; alert.messageText=MWL(@"Keyboard shortcuts");
     NSMutableArray *lines=[NSMutableArray array];
-    for (NSArray *row in @[@[@"⌘K / ⇧⌘F",@"Search chats"],@[@"⌘F",@"Find in Chat"],@[@"⌘L",@"Focus the message input"],@[@"⌃2",@"Go to the message list"],@[@"⌘B",@"Collapse or expand the chat list"],@[@"⌘E",@"Archive or unarchive the open chat"],@[@"⌥↑ / ⌥↓",@"Previous / next chat"],@[@"⇧⌘1–4",@"Chats, calls, updates, communities"],@[@"R / E / C / F",@"Reply, react, copy, forward"],@[@"G",@"Go to the replied message (in the message list)"],@[@"⇧F10",@"Message menu (in the message list)"],@[@"⌘+ / ⌘− / ⌘0",@"Zoom in / out"],@[@"⇧⌘D",@"Toggle Dark Mode"],@[@"⇧⌘L",@"Lock macWhatsApp"]])
+    for (NSArray *row in @[@[@"⌘K / ⇧⌘F",@"Search chats"],@[@"⌘F",@"Find in Chat"],@[@"⌘J",@"Jump to Year…"],@[@"⌘L",@"Focus the message input"],@[@"⌃2",@"Go to the message list"],@[@"⌘B",@"Collapse or expand the chat list"],@[@"⌘E",@"Archive or unarchive the open chat"],@[@"⌥↑ / ⌥↓",@"Previous / next chat"],@[@"⇧⌘1–4",@"Chats, calls, updates, communities"],@[@"R / E / C / F",@"Reply, react, copy, forward"],@[@"G",@"Go to the replied message (in the message list)"],@[@"⇧F10",@"Message menu (in the message list)"],@[@"⌘+ / ⌘− / ⌘0",@"Zoom in / out"],@[@"⇧⌘D",@"Toggle Dark Mode"],@[@"⇧⌘L",@"Lock macWhatsApp"]])
         [lines addObject:[NSString stringWithFormat:@"%@    %@",row[0],MWL(row[1])]];
     alert.informativeText=[lines componentsJoinedByString:@"\n\n"]; [alert runModal];
 }
@@ -300,23 +303,14 @@
     }
     MWPop(menu,[sender isKindOfClass:NSView.class]?sender:_options);
 }
-- (void)startTray {
-    if (_demo) return;
-    if (!_tray) _tray=[NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
-    _tray.button.image=MWSymbol(@"bubble.left.and.bubble.right",@"macWhatsApp",15); _tray.button.imagePosition=NSImageLeading;
-    NSMenu *menu=[NSMenu new];
-    [menu addItemWithTitle:MWL(@"Open macWhatsApp") action:@selector(showMain:) keyEquivalent:@""].target=self;
-    [menu addItemWithTitle:MWL(@"Lock") action:@selector(lock:) keyEquivalent:@""].target=self;
-    [menu addItem:NSMenuItem.separatorItem]; [menu addItemWithTitle:MWL(@"Quit") action:@selector(terminate:) keyEquivalent:@""];
-    _tray.menu=menu;
-}
 - (void)updateBadge {
     if (_demo) return;
     NSUInteger n=0;
     if (!_locked) for (MWAccount *a in _accounts) for (MWRow *chat in a.store.chats.allValues)
         if (![chat[@"locked"] boolValue] && !MWMuted(chat) && ![chat[@"archived"] boolValue]) n+=[chat[@"unread"] unsignedIntegerValue];
     NSString *amount=n ? (n>999 ? @"999+" : @(n).stringValue) : @"";
-    if (![_tray.button.title isEqual:amount]) { _tray.button.title=amount; NSApp.dockTile.badgeLabel=amount; }
+    NSDockTile *dock=NSApp.dockTile;
+    if (![(dock.badgeLabel ?: @"") isEqualToString:amount]) dock.badgeLabel=amount;
 }
 - (void)clearNotificationsForAccount:(MWAccount *)account {
     if (_demo) return;
@@ -401,8 +395,10 @@
     _lockGeneration++;
     [_soundPreview stop]; [_advanced close]; _advanced=nil;
     if (NSApp.modalWindow) [NSApp abortModal];
+    [_sharedBrowser close];
     if (_window.attachedSheet) [_window endSheet:_window.attachedSheet returnCode:NSModalResponseCancel];
     [MWAvatar purgeCache];
+    [self resetYearHistory];
     [self resetMessagesSession];
     [_transcript showMessages:@[] chat:@""];
     [_muteExpiryTimer invalidate]; _muteExpiryTimer=nil;

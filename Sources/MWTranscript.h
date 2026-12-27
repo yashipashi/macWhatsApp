@@ -17,6 +17,7 @@ NS_ASSUME_NONNULL_BEGIN
 /// main-loop passes. Explicit jumps and account changes stay synchronous.
 - (void)showTimeline:(NSArray<NSDictionary *> *)messages chat:(NSString *)chatID;
 @property (nonatomic, copy, nullable) void (^visibleMessagesChanged)(void);
+@property (nonatomic, copy, nullable) void (^importHistory)(void);
 - (NSArray<NSDictionary *> *)visibleMessages;
 /// At most eight offscreen rows, nearest first in the current direction.
 - (NSArray<NSDictionary *> *)nearbyMessages;
@@ -26,6 +27,14 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)reloadChatFonts;
 - (void)focusMessages;
 - (void)historyKey:(NSInteger)key;
+@property (nonatomic, copy, nullable) void (^yearSelection)(long long timestamp);
+@property (nonatomic, copy, nullable) void (^pageHistory)(BOOL older);
+@property (nonatomic) BOOL browsingHistory;
+@property (nonatomic) BOOL linkedHistory;
+@property (nonatomic, readonly) BOOL hasHistoryRange;
+- (void)setHistoryFirst:(long long)first last:(long long)last;
+- (void)positionHistoryAt:(NSString *)messageID;
+- (void)showYearDial;
 - (void)copy:(nullable id)sender;
 @property (nonatomic) float voiceSpeed;
 - (void)playCompanion:(NSString *)path messageID:(NSString *)messageID;

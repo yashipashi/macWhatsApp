@@ -35,6 +35,7 @@ static BOOL Fail(NSError **error, NSString *reason) {
     BOOL _unknownSize;
     NSURL *_cache;
     BOOL _planned;
+    NSUInteger _processed, _totalSelected;
     double _lastUpdate;
 }
 
@@ -52,6 +53,7 @@ static BOOL Fail(NSError **error, NSString *reason) {
     MWPhoneImport *next=[[MWPhoneImport alloc] initWithAccount:_account archive:_archive];
     next.selectiveUSB=self.selectiveUSB;
     next.progress=self.progress;
+    next.commitProgress=self.commitProgress;
     return next;
 }
 
@@ -122,6 +124,11 @@ static BOOL Fail(NSError **error, NSString *reason) {
 - (BOOL)commit:(NSError **)error {
     if (!_planned || self.cancelled) return Fail(error,@"Inspect the backup before importing.");
     _planned=NO;
+    _processed=0;
+    _totalSelected=_selected.count;
+    _lastUpdate=NSProcessInfo.processInfo.systemUptime;
+    if (self.commitProgress) self.commitProgress(0,_totalSelected,0,0,NO);
+    if (self.cancelled) return NO;
     if (!MWImportHasRoom(MWImportFreeBytes(),self.additionalBytes))
         return Fail(error,@"There isn’t enough free space on this Mac. Free up storage and try again.");
     if (_attachments) {
@@ -129,7 +136,8 @@ static BOOL Fail(NSError **error, NSString *reason) {
         if (!folder.isAbsolutePath) return NO;
         _cache=[NSURL fileURLWithPath:folder isDirectory:YES];
     }
-    BOOL ok=[self scan:YES error:error];
+    BOOL ok=[self scan:YES error:error] && !self.cancelled;
+    if (ok && self.commitProgress) self.commitProgress(_processed,_totalSelected,_imported,_copied,YES);
     // Refresh even after a partial commit. Each page is independently atomic.
     if (_imported || _copied) [self request:@"finish" rows:nil error:NULL];
     return ok;
@@ -143,7 +151,7 @@ static BOOL Fail(NSError **error, NSString *reason) {
     BOOL ok=[_chats enumerateMessages:^BOOL(NSDictionary *row){
         if (self.cancelled) return NO;
         NSUInteger index=self->_scanned++;
-        if (self.progress && NSProcessInfo.processInfo.systemUptime-self->_lastUpdate>.15) {
+        if (!apply && self.progress && NSProcessInfo.processInfo.systemUptime-self->_lastUpdate>.15) {
             self->_lastUpdate=NSProcessInfo.processInfo.systemUptime;
             self.progress(index,self->_chats.messageCount);
         }
@@ -227,6 +235,16 @@ static BOOL Fail(NSError **error, NSString *reason) {
         if (!result) return NO;
         _imported+=[result[@"new"] count];
         _copied+=[result[@"kept"] count];
+        // A wireless update can win a race and leave a row with no new writes.
+        // Wait for the scan to succeed before reporting the final batch.
+        _processed+=page.count;
+        if (self.commitProgress && _processed<_totalSelected && !self.cancelled) {
+            double now=NSProcessInfo.processInfo.systemUptime;
+            if (now-_lastUpdate>=.15) {
+                _lastUpdate=now;
+                self.commitProgress(_processed,_totalSelected,_imported,_copied,NO);
+            }
+        }
         return YES;
     } @finally {
         // The worker resolves conflicts again after the scan. If wireless

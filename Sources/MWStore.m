@@ -66,6 +66,7 @@ NSString *MWText(MWRow *m) {
     NSInteger _headRank, _tailRank;
     NSMutableSet *_starIDs;
     NSArray<MWRow *> *_ordered;
+    NSMutableDictionary<NSString *,MWRow *> *_historyByID;
     NSMutableDictionary<NSString *,NSNumber *> *_messageIndexes;
     NSMutableSet<NSString *> *_changedMessageIDs;
     NSArray *_sortedChats;
@@ -133,6 +134,15 @@ static NSString *MWPersonalLabel(NSString *label,NSString *sender,NSString *alia
     if (!person.length || ![_chats[jid][@"kind"] isEqual:@"direct"]) return nil;
     NSString *number=[person hasSuffix:@"@lid"] ? _linkedIDs[person] : person;
     return [number hasSuffix:@"@s.whatsapp.net"] ? MWPhone(MWShortID(number)) : nil;
+}
+- (NSString *)savedNameForDirectChat:(NSString *)jid {
+    NSString *person=MWPersonID(jid);
+    if (!person.length || ![_chats[jid][@"kind"] isEqual:@"direct"]) return nil;
+    NSString *alias=_linkedIDs[person];
+    MWRow *contact=[self contactForID:person];
+    if (![contact[@"saved"] boolValue]) contact=[self contactForID:alias];
+    if (![contact[@"saved"] boolValue]) return nil;
+    return MWPersonalLabel(contact[@"full_name"],person,alias);
 }
 - (NSString *)authorForMessage:(MWRow *)message {
     if ([message[@"from_me"] boolValue]) return MWL(@"You");
@@ -212,6 +222,7 @@ static NSString *MWPersonalLabel(NSString *label,NSString *sender,NSString *alia
 }
 - (void)resetConversation {
     _selection=nil;
+    _historyByID=nil;
     _byID=[NSMutableDictionary dictionary];
     _arrival=[NSMutableDictionary dictionary];
     _headRank=_tailRank=0;
@@ -311,11 +322,45 @@ static NSString *MWPersonalLabel(NSString *label,NSString *sender,NSString *alia
     }
     return _ordered=[display copy];
 }
-- (MWRow *)message:(NSString *)identifier { return identifier ? _byID[identifier] : nil; }
+- (void)installHistoryRows:(NSArray<MWRow *> *)rows {
+    NSMutableDictionary *window=rows ? [NSMutableDictionary dictionary] : nil;
+    for (MWRow *m in rows) {
+        NSString *mid=m[@"id"];
+        if (mid && [m[@"chat"] isEqual:_selection] && ![m[@"apple"] boolValue])
+            window[mid]=_byID[mid] ?: _historyByID[mid] ?: m;
+    }
+    _historyByID=window;
+    _historyRevision++;
+}
+- (NSArray *)displayHistoryRows:(NSArray<MWRow *> *)rows {
+    NSSet *pins=[NSSet setWithArray:[_pins valueForKey:@"id"]];
+    NSMutableArray *result=[NSMutableArray arrayWithCapacity:rows.count];
+    for (MWRow *row in rows) {
+        if (row[@"linkedChat"]) {
+            NSString *number=[self phoneForDirectChat:row[@"linkedChat"]];
+            NSMutableDictionary *linked=row.mutableCopy;
+            linked[@"medium"]=number ? [@"WhatsApp · +" stringByAppendingString:number] : @"WhatsApp · Linked chat";
+            [result addObject:linked.copy];
+        }
+        else if ([row[@"apple"] boolValue]) [result addObject:row];
+        else if (_historyByID[row[@"id"]]) [result addObject:[self displayMessage:_historyByID[row[@"id"]] pinned:pins]];
+    }
+    return result.copy;
+}
+- (MWRow *)message:(NSString *)identifier { return identifier ? _byID[identifier] ?: _historyByID[identifier] : nil; }
+- (void)updateMessage:(MWRow *)m {
+    NSString *mid=m[@"id"];
+    if (mid && _historyByID[mid] && [m[@"chat"] isEqual:_selection]) {
+        _historyByID[mid]=m;
+        _historyRevision++;
+        if (!_byID[mid]) return;
+    }
+    [self merge:m];
+}
 - (MWRow *)older {
     if (!_selection) return nil;
     MWRow *first=self.messages.firstObject;
-    if (!first || _archiveExhausted) return @{@"type":@"FetchOlder",@"chat":_selection,@"explicit":@YES};
+    if (!first || _archiveExhausted) return nil;
     return @{@"type":@"LoadChat",@"chat":_selection,@"before":@[first[@"timestamp"],first[@"id"]]};
 }
 - (void)merge:(MWRow *)m {
@@ -372,8 +417,9 @@ static NSString *MWPersonalLabel(NSString *label,NSString *sender,NSString *alia
         NSNumber *sent=pin[@"sent_at"] ?: self->_byID[pin[@"id"]][@"timestamp"];
         return through && sent.longLongValue>through.longLongValue;
     }]];
-    if (mid) [self forgetMessage:mid];
+    if (mid) { [self forgetMessage:mid]; [_historyByID removeObjectForKey:mid]; }
     else {
+        for (NSString *key in _historyByID.allKeys) if (!keep(_historyByID[key])) [_historyByID removeObjectForKey:key];
         for (NSString *key in _byID.allKeys) if (!keep(_byID[key])) [self forgetMessage:key];
         if (!through) [_starIDs removeAllObjects];
         [self invalidateMessageOrder];
@@ -406,7 +452,8 @@ static NSString *MWPersonalLabel(NSString *label,NSString *sender,NSString *alia
     else if ([type isEqual:@"AccountRemoved"]) [self clear];
     else if ([type isEqual:@"Chats"] || [type isEqual:@"ChatUpdated"]) {
         if (!item || (![item[@"id"] hasSuffix:@"@g.us"] && item[@"id"] &&
-            ![(_chats[item[@"id"]][@"name"] ?: @"") isEqual:(item[@"name"] ?: @"")])) _nameRevision++;
+            (![(_chats[item[@"id"]][@"name"] ?: @"") isEqual:(item[@"name"] ?: @"")] ||
+             [_chats[item[@"id"]][@"locked"] boolValue]!=[item[@"locked"] boolValue]))) _nameRevision++;
         if (item) items=@[item]; else [_chats removeAllObjects];
         for (MWRow *c in items) if (c[@"id"]) _chats[c[@"id"]]=c;
         _sortedChats=nil; _filteredChats=nil;
@@ -458,16 +505,16 @@ static NSString *MWPersonalLabel(NSString *label,NSString *sender,NSString *alia
         if (![_starIDs isEqualToSet:next]) {
             [_changedMessageIDs unionSet:_starIDs];
             [_changedMessageIDs unionSet:next];
-            _starIDs=next;
+            _starIDs=next; _historyRevision++;
         }
     } else if ([type isEqual:@"StarChanged"] && current && e[@"message"]) {
         if ([e[@"starred"] boolValue]) [_starIDs addObject:e[@"message"]]; else [_starIDs removeObject:e[@"message"]];
-        [_changedMessageIDs addObject:e[@"message"]];
+        [_changedMessageIDs addObject:e[@"message"]]; _historyRevision++;
     } else if ([type isEqual:@"Pins"] && current) {
         if (![_pins isEqual:items]) {
             [_changedMessageIDs addObjectsFromArray:[_pins valueForKey:@"id"]];
             [_changedMessageIDs addObjectsFromArray:[items valueForKey:@"id"]];
-            _pins=items;
+            _pins=items; _historyRevision++;
         }
     } else if ([type isEqual:@"Messages"] && current) {
         BOOL older=[e[@"older"] boolValue];
@@ -486,15 +533,15 @@ static NSString *MWPersonalLabel(NSString *label,NSString *sender,NSString *alia
         // Background and late phone replies may only populate the archive.
         // Even more=false may mean a final page was stored locally.
         _archiveExhausted=!_byID.count && ![e[@"silent"] boolValue];
-    } else if ([type isEqual:@"MessageUpdated"]) [self merge:item];
+    } else if ([type isEqual:@"MessageUpdated"]) [self updateMessage:item];
     else if ([type isEqual:@"Incoming"] && chat) {
         if (![e[@"message"][@"from_me"] boolValue]) [self updateTyping:nil chat:chat sender:e[@"message"][@"sender"]];
         [self merge:e[@"message"]];
     }
     else if ([type isEqual:@"MessageDeleted"] && chat && e[@"id"]) [self pruneChat:chat message:e[@"id"] through:nil];
     else if ([type isEqual:@"Media"] && current && e[@"path"] && e[@"message"]) {
-        NSMutableDictionary *m=[_byID[e[@"message"]] mutableCopy], *c=[m[@"content"] mutableCopy], *media=[c[@"media"] mutableCopy];
-        if (media) { media[@"path"]=e[@"path"]; c[@"media"]=media; m[@"content"]=c; [self merge:m]; }
+        NSMutableDictionary *m=[[self message:e[@"message"]] mutableCopy], *c=[m[@"content"] mutableCopy], *media=[c[@"media"] mutableCopy];
+        if (media) { media[@"path"]=e[@"path"]; c[@"media"]=media; m[@"content"]=c; [self updateMessage:m]; }
     }
 }
 @end

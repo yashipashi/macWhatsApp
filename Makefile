@@ -3,7 +3,7 @@ export PATH := $(HOME)/.cargo/bin:/opt/homebrew/bin:/opt/homebrew/opt/rustup/bin
 export MACOSX_DEPLOYMENT_TARGET := 14.0
 CC := xcrun clang
 FLAGS := -O2 -fobjc-arc -fblocks -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -ISources -IBridge
-LINK := -lsqlite3 -framework Contacts -framework Security -framework Cocoa -framework LocalAuthentication -framework UserNotifications -framework AVKit -framework AVFoundation -framework QuartzCore -framework ImageIO -framework CoreMedia -framework CoreImage -framework CoreGraphics -framework UniformTypeIdentifiers -framework AudioToolbox -framework Quartz
+LINK := -lsqlite3 -framework Contacts -framework Security -framework Cocoa -framework LocalAuthentication -framework UserNotifications -framework AVKit -framework AVFoundation -framework QuartzCore -framework ImageIO -framework CoreMedia -framework CoreImage -framework CoreGraphics -framework UniformTypeIdentifiers -framework AudioToolbox -framework Quartz -framework QuickLookThumbnailing
 # The hardened client only loads system libraries, even without an Apple Team ID.
 ENGINE_LIB := build/zapfast-main/target/release/libzapfast.a
 ENGINE_LINK := $(ENGINE_LIB) -Wl,-dead_strip -Wl,-exported_symbol,_mw_* -Wl,-u,_mw_animated_read -Wl,-u,_mw_animated_free -Wl,-u,_mw_copy_line -Wl,-u,_mw_decode_voice -Wl,-u,_mw_free_voice -framework SystemConfiguration -framework OpenGL -framework ApplicationServices -framework CoreVideo -framework Carbon -framework CoreLocation -framework Metal -framework CoreText -framework ServiceManagement -framework CoreAudio -framework ColorSync -framework CoreServices -lc++ -liconv -lz
@@ -36,11 +36,11 @@ bridge-test:
 	$(CC) $(FLAGS) -DMW_DEMO=0 -DMW_BRIDGE_TEST=1 $(SRC) -Lbuild/adapter-tests/target/debug -lcheck_mw $(LINK) -framework ServiceManagement -o build/link-check
 	@echo "AppKit linked against the isolated Rust test library"
 check-live: stage
-	bash Bridge/cargo.sh test --locked --lib -- mac_archive::tests mac_phone::tests mac_bridge::tests mac_copy::tests mac_desktop::tests animation::mac_animated::tests app_lock::tests sticker_pace::tests
+	bash Bridge/cargo.sh test --locked --lib -- mac_archive::tests mac_history::tests mac_phone::tests mac_bridge::tests mac_copy::tests mac_desktop::tests animation::mac_animated::tests app_lock::tests sticker_pace::tests
 	$(MAKE) app
 	$(MAKE) verify-live
-LIVE_DIR := $(if $(filter 1,$(MW_STAGE_UPDATE)),build/Update-0.1.3-16,build)
-verify-preview: LIVE_DIR := build/Preview-0.1.3-16
+LIVE_DIR := $(if $(filter 1,$(MW_STAGE_UPDATE)),build/Update-0.1.3-25,build)
+verify-preview: LIVE_DIR := build/Preview-0.1.3-25
 verify-live verify-preview:
 	bash Bridge/signing.sh $(if $(filter verify-preview,$@),verify-preview,verify) $(LIVE_DIR)/macWhatsApp.app
 	$(MAKE) test-runtime LIVE_DIR="$(LIVE_DIR)"
@@ -52,7 +52,7 @@ test-runtime:
 	./$(LIVE_DIR)/animated-tests
 benchmark:
 	cd Benchmarks && ./run.sh
-test: demo phone-test signing-test messages-test reader-test session-test
+test: demo phone-test signing-test messages-test reader-test session-test year-test
 	$(CC) $(FLAGS) -DMW_DEMO=0 -fsyntax-only $(SRC)
 	$(CC) $(FLAGS) Sources/MWLocalization.m Sources/MWStore.m Sources/MWEngine.m Tests/StoreTests.m -DMW_DEMO=1 $(LINK) -o build/store-tests
 	./build/store-tests
@@ -107,6 +107,14 @@ messages-test:
 	@mkdir -p build
 	$(CC) $(FLAGS) Sources/MWAppleContacts.m Tests/AppleContactsTests.m -framework Foundation -framework Contacts -o build/apple-contacts-tests
 	./build/apple-contacts-tests
+	$(CC) $(FLAGS) Sources/MWEmailSuggestions.m Tests/EmailSuggestionsTests.m -framework Foundation -o build/email-suggestions-tests
+	./build/email-suggestions-tests
+	$(CC) $(FLAGS) Sources/MWLocalization.m Sources/MWAddressPicker.m Tests/AddressPickerTests.m -framework AppKit -framework Foundation -o build/address-picker-tests
+	./build/address-picker-tests
+	$(CC) $(FLAGS) -DMW_DEMO=1 Sources/MWLocalization.m Sources/MWStore.m Sources/MWEngine.m Sources/MWViews.m Sources/MWFormatting.m Sources/MWShared.m Sources/MWSharedExport.m Sources/MWAppleReader.m Sources/MWTranscript.m Sources/MWCopy.m Sources/MWAnimated.m Sources/MWThumbnails.m $(APPLE_MEDIA) Tests/SharedPagingTests.m $(LINK) -o build/shared-paging-tests
+	./build/shared-paging-tests
+	$(CC) $(FLAGS) Sources/MWSharedExport.m Sources/MWAppleAttachment.m Tests/SharedExportTests.m $(LINK) -o build/shared-export-tests
+	./build/shared-export-tests
 	$(CC) $(FLAGS) Sources/MWAppleReader.m $(APPLE_MEDIA) Sources/MWTimeline.m Tests/AppleReaderTests.m $(LINK) -o build/apple-reader-tests
 	./build/apple-reader-tests
 	$(CC) $(FLAGS) Sources/MWAppleAttachment.m Tests/AppleAttachmentTests.m $(LINK) -o build/apple-attachment-tests
@@ -125,5 +133,11 @@ reader-test:
 .PHONY: session-test
 session-test:
 	@mkdir -p build
-	$(CC) $(FLAGS) Sources/MWLocalization.m Sources/MWStore.m Sources/MWAppleContacts.m Sources/MWAppleReader.m $(APPLE_MEDIA) Sources/MWAddressPicker.m Sources/MWMessagesHistory.m Sources/MWTimeline.m Tests/MessagesHistoryTests.m $(LINK) -o build/messages-session-tests
+	$(CC) $(FLAGS) Sources/MWLocalization.m Sources/MWStore.m Sources/MWAppleContacts.m Sources/MWAppleReader.m $(APPLE_MEDIA) Sources/MWAddressPicker.m Sources/MWLinkedChats.m Sources/MWEmailSuggestions.m Sources/MWMessagesHistory.m Sources/MWTimeline.m Tests/MessagesHistoryTests.m $(LINK) -o build/messages-session-tests
 	./build/messages-session-tests
+
+.PHONY: year-test
+year-test:
+	@mkdir -p build
+	$(CC) $(FLAGS) -DMW_DEMO=1 Sources/MWLocalization.m Sources/MWStore.m Sources/MWEngine.m Sources/MWTimeline.m Sources/MWYearHistory.m Sources/MWHistoryNavigation.m Sources/MWLinkedChats.m Sources/MWAppleContacts.m Sources/MWAddressPicker.m Sources/MWTranscript.m Sources/MWThumbnails.m $(APPLE_MEDIA) Sources/MWAnimated.m Sources/MWFormatting.m Sources/MWCopy.m Tests/YearHistoryTests.m $(LINK) -o build/year-tests
+	./build/year-tests

@@ -11,3 +11,10 @@ typedef enum {
     MWUSBPhoneCancelled, MWUSBTimeout, MWUSBFolder, MWUSBSelection,
     MWUSBAuthentication, MWUSBPreparing
 } MWUSBStage;
+
+// Optional "MWUSB H 22 <hint>" before the final MWUSB E 22 205 record.
+typedef enum {
+    MWUSBHintNone=0, MWUSBHintInventory=1, MWUSBHintMetadata=2,
+    MWUSBHintReadback=3, MWUSBHintSnapshot=4, MWUSBHintIntegrity=5,
+    MWUSBHintLast=MWUSBHintIntegrity
+} MWUSBFailureHint;

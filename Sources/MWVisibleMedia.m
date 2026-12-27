@@ -261,7 +261,9 @@ static MWMediaQueue *MWQueueForAccount(MWAccount *account) {
 }
 
 - (BOOL)canCheckMedia:(MWAccount *)account chat:(NSString *)chat {
-    return !_demo && !_locked && _cover.hidden && NSApp.active && _window.keyWindow &&
+    // Date jumps are local browsing. A flick through old years must not
+    // enqueue automatic downloads for every missing historical attachment.
+    return !_demo && !_locked && !_transcript.browsingHistory && _cover.hidden && NSApp.active && _window.keyWindow &&
         _window.visible && !_window.miniaturized && !_transcript.hiddenOrHasHiddenAncestor &&
         account==_active && account.store==_store && [chat isEqual:_store.selection] &&
         [chat isEqual:_shownChat] && [_store.link[@"state"] isEqual:@"Connected"] &&

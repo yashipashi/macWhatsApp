@@ -262,7 +262,6 @@ static CGFloat fontRowCenter(NSUInteger row) { return 262-76*row; }
     [_advanced close];
     _advanced=nil;
     [self installMenu];
-    [self startTray];
     for (NSMenuItem *b in [_chips arrayByAddingObjectsFromArray:_nav]) b.title=MWL(b.identifier);
     for (NSView *pane in @[_rail,_sidebar,_conversation,_header,_editor,_field])
         for (NSView *v in pane.subviews)
@@ -384,7 +383,7 @@ static CGFloat fontRowCenter(NSUInteger row) { return 262-76*row; }
     NSView *data=tab(pages,@"Data");
     title(data,@"History and media",304);
     action(data,@"Import from iPhone…",self,@selector(importPhone:),265,301,219).enabled=!_demo && !_phoneImport && [_store.me[@"id"] hasSuffix:@"@s.whatsapp.net"];
-    check(data,@"Load older history in the background",@"Prefetch",![Prefs boolForKey:@"NoHistory"],self,273).enabled=!_demo;
+    put(data,MWLabel(MWL(@"Import older chats over USB or from a Finder backup."),12,NSFontWeightRegular),20,271,472,23);
     NSButton *automatic=check(data,@"Automatically download media up to 64 MiB",@"AutoMedia",
                               MWAutoMediaEnabled(Prefs, _active.uid),self,244);
     automatic.enabled=!_demo;
@@ -491,9 +490,6 @@ static CGFloat fontRowCenter(NSUInteger row) { return 262-76*row; }
     } else if ([key isEqual:@"KeepArchived"]) {
         [Prefs setBool:!on forKey:[account.uid stringByAppendingString:@".Unarchive"]];
         [self send:@{@"type":@"SetKeepChatsArchived",@"value":MWBool(on)}];
-    } else if ([key isEqual:@"Prefetch"]) {
-        [Prefs setBool:!on forKey:@"NoHistory"];
-        for (MWAccount *a in _accounts) [a send:MWPrefetch(on,a.store.selection)];
     } else if ([key isEqual:@"LockApp"]) {
         sender.state=on?NSControlStateValueOff:NSControlStateValueOn;
         if ([Prefs stringForKey:@"LockVerifier"]) { [self refreshLoginState]; return; }

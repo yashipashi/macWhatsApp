@@ -5,6 +5,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// One private USB session per instance. Work and progress run on the caller's
 /// background queue. The returned folder stays valid until close.
 @interface MWPhoneUSB : NSObject
+/// Install before starting a pass. The worker reports cumulative bytes read
+/// and completed files, current staged bytes, and the phone's estimate
+/// (0 until available). Each pass starts over, including the attachment pass.
+@property (nonatomic, copy, nullable) void (^transferProgress)(uint64_t bytes, uint64_t files, uint64_t keptBytes, NSInteger percent);
 + (BOOL)available;
 /// Optional live app startup task. Run off the main thread.
 + (void)cleanupAbandonedBackups;

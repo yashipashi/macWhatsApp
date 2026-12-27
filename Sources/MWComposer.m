@@ -1169,8 +1169,6 @@ static MWComposition *State(MWAccount *a) {
         s.packMessage = mid;
         [self send:@{@"type":@"ViewStickerPack",@"chat":chat,@"message":mid}];
         [self toast:MWL(@"Loading sticker pack…")];
-    } else if ([action isEqual:@"refreshPoll"]) {
-        [self send:@{@"type":@"RefreshPoll",@"chat":chat,@"message":mid}];
     } else if ([action isEqual:@"motion"]) {
         if (_recorder) { [self toast:MWL(@"Finish your recording before playing a clip.")]; return YES; }
         NSString *clip = content[@"motion"][@"path"] ?: content[@"audio"][@"path"] ?: s.motionPaths[mid];

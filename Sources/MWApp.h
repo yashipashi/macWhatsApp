@@ -37,7 +37,7 @@ static inline BOOL MWAutoMediaEnabled(NSUserDefaults *defaults, NSString *uid) {
 - (NSString *)name;
 @end
 
-@class MWPinnedGrid, MWMessagesSession, MWMutedGroups;
+@class MWAppleHistory, MWYearHistory, MWPinnedGrid, MWMessagesSession, MWMutedGroups;
 @interface MWApp : NSObject <NSApplicationDelegate, NSWindowDelegate, NSTableViewDelegate, NSTableViewDataSource, NSSearchFieldDelegate, NSTextViewDelegate, UNUserNotificationCenterDelegate> {
     NSWindow *_window;
     MWPane *_root,*_rail,*_sidebar,*_header,*_editor,*_field,*_empty,*_cover,*_notice;
@@ -60,7 +60,6 @@ static inline BOOL MWAutoMediaEnabled(NSUserDefaults *defaults, NSString *uid) {
     NSSearchField *_search;
     NSButton *_send,*_plus,*_emoji,*_record,*_cancel,*_more,*_video,*_new,*_options;
     NSArray<NSMenuItem *> *_nav,*_chips;
-    NSStatusItem *_tray;
     NSMutableArray<MWAccount *> *_accounts;
     MWAccount *_active;
     MWStore *_store;
@@ -71,9 +70,11 @@ static inline BOOL MWAutoMediaEnabled(NSUserDefaults *defaults, NSString *uid) {
     BOOL _sessionProxy,_documents,_once,_locked,_authenticating,_demo,_refreshing,_olderPending,_finding;
     NSTimer *_draftTimer,*_typingTimer,*_searchTimer,*_toastTimer,*_voiceTimer;
     AVAudioRecorder *_recorder;
-    NSWindow *_preferences;
+    NSWindow *_preferences, *_sharedBrowser;
     id _phoneImport;
     MWMessagesSession *_messagesSession;
+    MWYearHistory *_yearHistory;
+    NSDictionary *_linkedChatCache;
     BOOL _quitAfterPhoneImport;
     NSArray *_forwardIDs;
     NSTextView *_receiptText;
@@ -95,8 +96,16 @@ static inline BOOL MWAutoMediaEnabled(NSUserDefaults *defaults, NSString *uid) {
 @interface MWApp (SharedActions)
 - (void)exercise;
 - (void)messagesHistory:(id)sender;
+- (BOOL)canReviewHistories;
 - (void)messagesAddresses:(id)sender;
 - (void)resetMessagesSession;
+- (MWAppleHistory *)appleHistory;
+- (void)resetYearHistory;
+- (NSArray<NSString *> *)linkedWhatsAppChats:(NSString *)jid;
+- (void)showSharedMessage:(NSString *)mid source:(NSString *)source primary:(NSString *)primary timestamp:(long long)timestamp;
+- (NSArray *)timelineWithHistory:(NSArray *)live;
+- (void)selectHistoryTime:(long long)timestamp;
+- (void)pageYearHistory:(BOOL)older;
 - (void)pollMessagesHistory;
 - (NSArray *)combinedMessages:(NSArray *)whatsapp;
 - (BOOL)pageMessagesHistory;
@@ -136,6 +145,7 @@ static inline BOOL MWAutoMediaEnabled(NSUserDefaults *defaults, NSString *uid) {
 - (void)dropPreviewForAccount:(MWAccount *)account;
 - (void)removeReadNotifications:(MWRow *)event account:(MWAccount *)account;
 - (void)formatSelection:(id)sender;
+- (BOOL)resolvingHistoryLinks;
 - (void)sharedResults:(MWRow *)event;
 - (void)render;
 - (void)refreshList;
@@ -175,7 +185,6 @@ static inline BOOL MWAutoMediaEnabled(NSUserDefaults *defaults, NSString *uid) {
 - (NSInteger)sidebarRowForChatIndex:(NSInteger)index;
 - (void)applyChatFonts;
 - (void)updateBadge;
-- (void)startTray;
 - (void)applyLink;
 - (void)submit:(id)sender;
 - (void)attach:(NSArray<NSURL *> *)files documents:(BOOL)documents;

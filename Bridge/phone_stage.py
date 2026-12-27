@@ -19,6 +19,8 @@ replace_once("backend.rs", "pub enum Command {", """pub enum Command {
     },""")
 replace_once("backend/worker.rs", "mod archive_chats;", """mod archive_chats;
 mod mac_phone;""")
+replace_once("archive.rs", "mod broadcast_lists;", """mod broadcast_lists;
+mod mac_history;""")
 replace_once("backend/worker.rs", "            Command::SetHistoryPrefetch { on, focused } => {", """            Command::MacPhone { request, reply } => {
                 let _ = reply.send(self.mac_phone_request(request));
             }

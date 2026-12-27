@@ -65,7 +65,7 @@ NSString *MWCommandJSON(NSDictionary *command) {
 
 - (NSDictionary *)phoneArchive:(NSDictionary *)request {
 #if !MW_DEMO
-    NSAssert(!NSThread.isMainThread, @"The import queue waits for the archive");
+    NSAssert(!NSThread.isMainThread, @"The caller waits for the archive");
     NSString *json=MWCommandJSON(request);
     if (!json) return nil;
     __block void *ticket=NULL;

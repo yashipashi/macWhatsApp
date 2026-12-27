@@ -5,6 +5,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdlib.h>
 #include <sys/file.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
@@ -173,7 +174,18 @@ static NSString *USBStageName(int step) {
     }
 }
 
-static NSString *USBFailure(int status, int stage, int detail) {
+static NSString *USBBackupProblem(MWUSBFailureHint hint) {
+    switch (hint) {
+        case MWUSBHintInventory: return @"The iPhone found files missing from the backup directory.";
+        case MWUSBHintMetadata: return @"The iPhone couldn’t read the backup index or status.";
+        case MWUSBHintReadback: return @"The iPhone requested files the selective scan didn’t keep.";
+        case MWUSBHintSnapshot: return @"The iPhone couldn’t move files from the backup snapshot.";
+        case MWUSBHintIntegrity: return @"The iPhone couldn’t verify the backup contents.";
+        default: return @"The iPhone reported a problem with the backup.";
+    }
+}
+
+static NSString *USBFailure(int status, int stage, int detail, MWUSBFailureHint hint) {
     if (WIFSIGNALED(status))
         return [NSString stringWithFormat:@"The USB helper stopped during %@ (signal %d). Check the Homebrew libimobiledevice installation and try again.",USBStageName(stage),WTERMSIG(status)];
     int code=WIFEXITED(status) ? WEXITSTATUS(status) : MWUSBInvalid;
@@ -190,7 +202,13 @@ static NSString *USBFailure(int status, int stage, int detail) {
             reason=@"Wait for other Finder syncs and backups to finish, then try again.";
             break;
         case MWUSBRejected:
-            reason=@"The iPhone declined or stopped the backup. Unlock the phone and enter its passcode if requested.";
+            if (detail==205) {
+                NSString *next=hint==MWUSBHintReadback ? @"Choose a completed Finder backup to continue." :
+                    @"Start a new scan or choose a completed Finder backup.";
+                return [NSString stringWithFormat:@"%@ %@\n\nUSB %d / %d",USBBackupProblem(hint),next,code,detail];
+            }
+            reason=detail==208 ? @"Unlock the iPhone and approve the backup if prompted, then try again." :
+                @"The iPhone stopped the backup. Start a new scan or choose a completed Finder backup.";
             break;
         case MWUSBFolder: case MWUSBSelection:
             reason=@"Check temporary storage and file permissions on this Mac.";
@@ -202,6 +220,20 @@ static NSString *USBFailure(int status, int stage, int detail) {
             reason=@"Try again or choose a completed Finder backup. If this repeats, report the code below.";
     }
     return [NSString stringWithFormat:@"Transfer stopped during %@. %@\n\nUSB %d / %d", USBStageName(code), reason, code, detail];
+}
+
+// Validate the entire record before converting. strtoull alone would also
+// accept signs, leading whitespace and partial fields.
+static BOOL USBReadCounters(NSString *line, uint64_t counters[3]) {
+    if (![line rangeOfString:@"\\AB [0-9]{1,20} [0-9]{1,20} [0-9]{1,20}\\z"
+                      options:NSRegularExpressionSearch].length) return NO;
+    NSArray *fields=[line componentsSeparatedByString:@" "];
+    for (NSUInteger i=0; i<3; ++i) {
+        errno=0;
+        counters[i]=strtoull([fields[i+1] UTF8String],NULL,10);
+        if (errno==ERANGE) return NO;
+    }
+    return YES;
 }
 
 // Read only bounded numeric records from the helper. A record can span reads
@@ -235,7 +267,10 @@ static NSString *USBFailure(int status, int stage, int detail) {
     NSProcessInfo *clock = NSProcessInfo.processInfo;
     NSTimeInterval start = clock.systemUptime, stop = 0, checkSpace = start;
     NSString *failure = nil;
-    int status = 0, lastPercent = -1, step = 0, detail = 0;
+    int status = 0, lastPercent = 0, step = 0, detail = 0;
+    MWUSBFailureHint pendingHint=MWUSBHintNone, hint=MWUSBHintNone;
+    uint64_t readBytes=0, files=0, keptBytes=0;
+    void (^report)(uint64_t,uint64_t,uint64_t,NSInteger)=self.transferProgress;
     BOOL done = NO;
     NSString *tail = @"";
     struct pollfd output = {stream[0], POLLIN, 0};
@@ -269,32 +304,57 @@ static NSString *USBFailure(int status, int stage, int detail) {
             else failure = @"Cannot identify a single iPhone. Disconnect other devices and try again.";
         } else if (!failure && !self.cancelled) {
             NSString *part = [[NSString alloc] initWithBytes:bytes length:n encoding:NSISOLatin1StringEncoding];
-            NSArray *lines = [[tail stringByAppendingString:part] componentsSeparatedByString:@"\n"];
-            tail = [lines.lastObject length] <= 96 ? lines.lastObject : @"";
-            for (NSUInteger i=0; i+1<lines.count; i++) {
+            // A nil tail means the previous fragment exceeded the limit.
+            // Drop its entire remainder, even if it looks like a new record.
+            NSArray *lines = [[(tail ?: @"") stringByAppendingString:part] componentsSeparatedByString:@"\n"];
+            if (!tail && lines.count==1) continue;
+            NSUInteger first=tail ? 0 : 1;
+            tail = [lines.lastObject length] <= 96 ? lines.lastObject : nil;
+            for (NSUInteger i=first; i+1<lines.count && !self.cancelled; i++) {
                 NSString *line=lines[i];
                 if (line.length>96) continue;
-                if ([line rangeOfString:@"^MWUSB [SE] [0-9]{1,3} -?[0-9]{1,10}$" options:NSRegularExpressionSearch].length) {
+                if ([line hasPrefix:@"B "]) {
+                    uint64_t next[3];
+                    if (!report || !USBReadCounters(line,next) || next[0]<readBytes || next[1]<files) continue;
+                    // Files may be replaced or removed from the staged backup.
+                    if (next[0]==readBytes && next[1]==files && next[2]==keptBytes) continue;
+                    readBytes=next[0]; files=next[1]; keptBytes=next[2];
+                    report(readBytes,files,keptBytes,lastPercent);
+                    continue;
+                }
+                // A hint describes only the next matching rejection. Progress
+                // counters can still arrive while the helper closes the stream.
+                if ([line hasPrefix:@"MWUSB H "]) {
+                    pendingHint=MWUSBHintNone;
+                    if ([line rangeOfString:@"\\AMWUSB H 22 [1-9]\\z" options:NSRegularExpressionSearch].length) {
+                        int value=[line characterAtIndex:line.length-1]-'0';
+                        if (value<=MWUSBHintLast) pendingHint=(MWUSBFailureHint)value;
+                    }
+                    continue;
+                }
+                if ([line rangeOfString:@"\\AMWUSB [SE] [0-9]{1,3} -?[0-9]{1,10}\\z" options:NSRegularExpressionSearch].length) {
                     NSArray *fields=[line componentsSeparatedByString:@" "];
                     int value=[fields[2] intValue];
+                    hint=[line isEqual:@"MWUSB E 22 205"] ? pendingHint : MWUSBHintNone;
+                    pendingHint=MWUSBHintNone;
                     if ([fields[1] isEqual:@"E"]) {
                         detail=[fields[3] intValue];
                         continue;
                     }
                     step=value;
-                    if (progress) {
+                    if (progress && !lastPercent && !readBytes && !files && !keptBytes) {
                         if (step==MWUSBLock) progress(@"Waiting for the iPhone sync lock…");
                         if (step==MWUSBPreparing) progress(@"Preparing backup… Approve it on your iPhone if asked.");
-                        if (step==MWUSBUpload && lastPercent<0) progress(@"Reading iPhone files…");
+                        if (step==MWUSBUpload) progress(@"Reading iPhone files…");
                     }
                     continue;
                 }
-                NSRange match=[line rangeOfString:@"\\] +[0-9]{1,3}%" options:NSRegularExpressionSearch];
-                if (progress && match.length) {
-                    int percent=[[line substringFromIndex:match.location + 1] intValue];
-                    if (percent>=0 && percent<=100 && percent!=lastPercent) {
+                if ([line rangeOfString:@"\\A\\] [0-9]{1,3}%\\z" options:NSRegularExpressionSearch].length) {
+                    int percent=[[line substringFromIndex:2] intValue];
+                    if (percent>lastPercent && percent<=100) {
                         lastPercent=percent;
-                        progress([NSString stringWithFormat:@"Reading iPhone… %d%%",percent]);
+                        if (report) report(readBytes,files,keptBytes,lastPercent);
+                        else if (progress) progress([NSString stringWithFormat:@"Reading iPhone… %d%%",percent]);
                     }
                 }
             }
@@ -306,7 +366,7 @@ static NSString *USBFailure(int status, int stage, int detail) {
     if (list && (!WIFEXITED(status) || WEXITSTATUS(status)))
         return Fail(error, @"Could not read iPhone details. Unlock it, tap Trust and try again, or choose a Finder backup.");
     if (!WIFEXITED(status) || WEXITSTATUS(status))
-        return Fail(error, USBFailure(status,step,detail));
+        return Fail(error, USBFailure(status,step,detail,hint));
     return YES;
 }
 

@@ -130,6 +130,7 @@ static void testArchiveCursor(void) {
     MWStore *s=[MWStore new];
     [s apply:@{@"type":@"Chats",@"items":@[@{@"id":@"a"},@{@"id":@"b"}]}];
     s.selection=@"a";
+    assert(!s.older);
     // SQL row order differs from lexical ID order within one second.
     [s apply:@{@"type":@"Messages",@"chat":@"a",@"messages":@[row(@"z"),row(@"a")]}];
     assert([s.older[@"before"][1] isEqual:@"z"]);
@@ -143,7 +144,7 @@ static void testArchiveCursor(void) {
     x[@"history_order"]=@4; w[@"history_order"]=@4;
     [s apply:@{@"type":@"Messages",@"chat":@"a",@"older":@YES,@"complete":@YES,@"messages":@[x,w]}];
     assert([s.messages.firstObject[@"id"] isEqual:@"x"]);
-    assert([s.older[@"type"] isEqual:@"FetchOlder"]);
+    assert(!s.older);
     [s apply:@{@"type":@"OlderFetched",@"chat":@"b",@"silent":@YES}];
     assert(s.archiveExhausted);
     [s apply:@{@"type":@"OlderFetched",@"chat":@"a",@"silent":@YES,@"more":@NO}];

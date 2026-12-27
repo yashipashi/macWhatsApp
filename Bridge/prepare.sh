@@ -42,6 +42,7 @@ if ! grep -q '^mod mac_animated;' "$dst/src/animation.rs"; then
 fi
 if ! cmp -s Bridge/mac_animated.rs "$dst/src/mac_animated.rs"; then cp Bridge/mac_animated.rs "$dst/src/"; fi
 python3 Bridge/phone_stage.py
+if ! cmp -s Bridge/mac_history.rs "$dst/src/archive/mac_history.rs"; then cp Bridge/mac_history.rs "$dst/src/archive/"; fi
 if ! cmp -s Bridge/mac_phone.rs "$dst/src/backend/worker/mac_phone.rs"; then cp Bridge/mac_phone.rs "$dst/src/backend/worker/"; fi
 if ! grep -q '^mod mac_archive;' "$dst/src/lib.rs"; then printf '\nmod mac_archive;\n' >> "$dst/src/lib.rs"; fi
 if ! cmp -s Bridge/mac_archive.rs "$dst/src/mac_archive.rs"; then cp Bridge/mac_archive.rs "$dst/src/"; fi

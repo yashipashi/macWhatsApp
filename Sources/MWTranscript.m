@@ -11,6 +11,7 @@
 #import <Quartz/Quartz.h>
 #import <QuartzCore/QuartzCore.h>
 #import <dlfcn.h>
+#import "MWYearDial.inc"
 
 #pragma mark - Row measurement
 
@@ -268,16 +269,16 @@ static void MWAttachmentUnavailable(NSWindow *window) {
                 _extraAction=@"openMessages";
                 _extraTitle=MWL(@"Open Messages");
             }
+        } else if (_message[@"linkedChat"]) {
+            // Extra actions may send a command to the selected contact.
+            _extraAction=nil;
+            _extraTitle=nil;
         } else if ([kind isEqual:@"sticker_pack"]) {
             _extraTitle = [NSString stringWithFormat:@"View pack  ·  %@ stickers", c[@"count"] ?: @0];
             _extraAction = @"viewPack";
         } else if (c[@"motion"] || c[@"audio"]) {
             _extraTitle = c[@"motion"] ? MWL(@"Play motion photo") : MWL(@"Play sticker sound");
             _extraAction = @"motion";
-        } else if ([kind isEqual:@"poll"] && ([c[@"state"][@"refresh_needed"] boolValue] ||
-                   [c[@"state"][@"refresh_failed"] boolValue] || [c[@"state"][@"refreshing"] boolValue])) {
-            _extraTitle = [c[@"state"][@"refreshing"] boolValue] ? MWL(@"Updating votes…") : MWL(@"Refresh poll results");
-            _extraAction = @"refreshPoll";
         }
         NSString *status = _message[@"status"];
         NSDate *when = [NSDate dateWithTimeIntervalSince1970:[_message[@"timestamp"] doubleValue]];
@@ -445,6 +446,21 @@ static NSString *MWPreviewPath(NSDictionary *message) {
 @implementation MWPreviewItem
 @end
 
+// Use the actual gesture for speed, even at an edge where the clip doesn't
+// move. Adjusting the clip to preserve a page anchor isn't user input.
+@interface MWHistoryScroll : NSScrollView
+@property(nonatomic,copy) void (^wheel)(NSEvent *event);
+@property(nonatomic) BOOL handlingWheel;
+@end
+@implementation MWHistoryScroll
+- (void)scrollWheel:(NSEvent *)event {
+    _handlingWheel=YES;
+    [super scrollWheel:event];
+    _handlingWheel=NO;
+    if (_wheel && event.scrollingDeltaY!=0) _wheel(event);
+}
+@end
+
 @class MWBubbleCell;
 @interface MWTranscript () <NSTableViewDelegate, NSTableViewDataSource, QLPreviewPanelDataSource, QLPreviewPanelDelegate>
 @property (nonatomic, strong) NSTableView *table;
@@ -460,7 +476,11 @@ static NSString *MWPreviewPath(NSDictionary *message) {
 - (void)detectLinks:(NSArray<MWEntry *> *)entries;
 - (void)scheduleWarmup;
 @property (nonatomic, strong) NSMutableDictionary<NSString *,id> *transfers;
-@property (nonatomic, strong) NSScrollView *scroll;
+@property (nonatomic, strong) MWHistoryScroll *scroll;
+@property (nonatomic, strong) MWYearDial *yearDial;
+@property (nonatomic, strong) NSButton *latest;
+@property (nonatomic) long long historyFirst, historyLast;
+- (void)userScrolledOlder:(BOOL)older;
 @property (nonatomic, copy) NSString *chatID;
 @property (nonatomic, copy) NSString *displayLanguage;
 @property (nonatomic) NSUInteger displayedNameRevision;
@@ -488,7 +508,7 @@ static NSString *MWPreviewPath(NSDictionary *message) {
 - (void)quickLookMessage:(NSDictionary *)message;
 - (void)closeQuickLook;
 - (void)toggleAudio:(MWEntry *)entry;
-- (void)requestOlder;
+- (void)requestLocalPage;
 - (void)previewImage:(NSImage *)image path:(NSString *)path;
 - (void)notify:(NSString *)action message:(NSDictionary *)m value:(id)value;
 - (void)selectWithModifiers:(NSEvent *)event row:(NSUInteger)row;
@@ -878,6 +898,13 @@ static NSMenuItem *MWMenuAction(NSMenu *menu, NSString *title, NSString *symbol,
         if (row >= 0) [_owner selectWithModifiers:event row:row];
     } else if (NSPointInRect(p, _entry.quote)) {
         NSDictionary *q = _entry.message[@"quoted"];
+        if (_entry.message[@"linkedChat"]) {
+            if (!q[@"chat"] || [q[@"chat"] isEqual:_entry.message[@"chat"]]) {
+                NSString *mid=[NSString stringWithFormat:@"linked:%@:%@",_entry.message[@"linkedChat"],q[@"id"]];
+                if (_owner.indices[mid]) [_owner jumpToMessage:mid];
+            }
+            return;
+        }
         if ((!q[@"chat"] || [q[@"chat"] isEqual:_entry.message[@"chat"]]) && _owner.indices[q[@"id"] ?: @""]) [_owner jumpToMessage:q[@"id"]];
         else [_owner notify:@"quote" message:_entry.message value:q];
     } else if (NSPointInRect(p, _entry.preview)) MWOpenWeb(_entry.message[@"content"][@"preview"][@"url"]);
@@ -890,7 +917,7 @@ static NSMenuItem *MWMenuAction(NSMenu *menu, NSString *title, NSString *symbol,
 }
 - (NSMenu *)actions {
     NSDictionary *m = _entry.message, *c = m[@"content"];
-    BOOL local = [m[@"apple"] boolValue] || [m[@"id"] hasPrefix:@"zapfast-call-"] || _entry.system;
+    BOOL local = m[@"linkedChat"] || [m[@"apple"] boolValue] || [m[@"id"] hasPrefix:@"zapfast-call-"] || _entry.system;
     BOOL sent = ![m[@"status"] isEqual:@"failed"] && ![m[@"status"] isEqual:@"pending"];
     BOOL normal = !local && sent && ![c[@"kind"] isEqual:@"revoked"];
     NSMenu *menu = [NSMenu new];
@@ -913,7 +940,7 @@ static NSMenuItem *MWMenuAction(NSMenu *menu, NSString *title, NSString *symbol,
                 if (i>=self.owner.entries.count) return;
                 MWEntry *entry=self.owner.entries[i];
                 NSDictionary *message=entry.message;
-                if (![message[@"apple"] boolValue] && !entry.system && ![message[@"content"][@"kind"] isEqual:@"revoked"] &&
+                if (!message[@"linkedChat"] && ![message[@"apple"] boolValue] && !entry.system && ![message[@"content"][@"kind"] isEqual:@"revoked"] &&
                     ![message[@"status"] isEqual:@"failed"] && ![message[@"status"] isEqual:@"pending"] &&
                     ![message[@"id"] hasPrefix:@"zapfast-call-"] && message[@"id"]) [forward addObject:message[@"id"]];
             }];
@@ -927,9 +954,9 @@ static NSMenuItem *MWMenuAction(NSMenu *menu, NSString *title, NSString *symbol,
         MWMenuAction(menu, MWL(@"Copy Selected Messages"), @"doc.on.doc", @"copySelection", nil, self);
         MWMenuAction(menu, MWL(@"Copy This Message"), @"doc.on.doc", @"copy", nil, self);
     } else MWMenuAction(menu, MWL(@"Copy"), @"doc.on.doc", @"copy", nil, self);
-    if ([m[@"apple"] boolValue]) {
+    if (m[@"linkedChat"] || [m[@"apple"] boolValue]) {
         if (MWPreviewPath(m)) MWMenuAction(menu, MWL(@"Quick Look"), @"eye", @"quickLook", nil, self);
-        if (_entry.extraAction) MWMenuAction(menu, _entry.extraTitle, nil, _entry.extraAction, nil, self);
+        if (!m[@"linkedChat"] && _entry.extraAction) MWMenuAction(menu, _entry.extraTitle, nil, _entry.extraAction, nil, self);
         return menu;
     }
     if (c[@"media"]) {
@@ -943,8 +970,6 @@ static NSMenuItem *MWMenuAction(NSMenu *menu, NSString *title, NSString *symbol,
     }
     if (_entry.extraAction && ![c[@"state"][@"refreshing"] boolValue])
         MWMenuAction(menu, _entry.extraTitle, nil, _entry.extraAction, nil, self);
-    else if ([c[@"kind"] isEqual:@"poll"] && ![c[@"state"][@"refreshing"] boolValue])
-        MWMenuAction(menu, MWL(@"Refresh Poll Results"), @"arrow.clockwise", @"refreshPoll", nil, self);
     if (normal) {
         BOOL star = [m[@"starred"] boolValue], pinned = [m[@"pinned"] boolValue];
         MWMenuAction(menu, star ? MWL(@"Unstar") : MWL(@"Star"), star ? @"star.slash" : @"star", @"star", star ? @NO : @YES, self);
@@ -1424,7 +1449,7 @@ static NSMenuItem *MWMenuAction(NSMenu *menu, NSString *title, NSString *symbol,
 }
 - (void)copy:(id)sender { [_owner copy:sender]; }
 - (void)scrollWheel:(NSEvent *)event {
-    if (event.scrollingDeltaY > 0 && self.visibleRect.origin.y <= 2) [_owner requestOlder];
+    if (event.scrollingDeltaY > 0 && self.visibleRect.origin.y <= 2) [_owner requestLocalPage];
     [super scrollWheel:event];
 }
 - (void)keyDown:(NSEvent *)event {
@@ -1455,7 +1480,7 @@ static NSMenuItem *MWMenuAction(NSMenu *menu, NSString *title, NSString *symbol,
             return;
         }
     }
-    if (event.keyCode==119 || event.keyCode==115) [_owner historyKey:event.keyCode];
+    if (event.keyCode==119 || event.keyCode==115 || event.keyCode==116 || event.keyCode==121) [_owner historyKey:event.keyCode];
     else [super keyDown:event];
 }
 @end
@@ -1497,7 +1522,12 @@ static NSMenuItem *MWMenuAction(NSMenu *menu, NSString *title, NSString *symbol,
         _voiceSpeed = 1;
         _entries = @[];
         _indices = @{};
-        _scroll = [[NSScrollView alloc] initWithFrame:self.bounds];
+        _scroll = [[MWHistoryScroll alloc] initWithFrame:self.bounds];
+        __weak typeof(self) owner=self;
+        _scroll.wheel=^(NSEvent *event){
+            [owner.yearDial noteScrollEvent:event];
+            [owner userScrolledOlder:event.scrollingDeltaY>0];
+        };
         _scroll.drawsBackground = NO;
         _scroll.hasVerticalScroller = YES;
         _scroll.autohidesScrollers = YES;
@@ -1533,12 +1563,26 @@ static NSMenuItem *MWMenuAction(NSMenu *menu, NSString *title, NSString *symbol,
         _scroll.contentView.postsBoundsChangedNotifications = YES;
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(didScroll:) name:NSViewBoundsDidChangeNotification object:_scroll.contentView];
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(calendarDayChanged:) name:NSCalendarDayChangedNotification object:nil];
-        _older = [NSButton buttonWithTitle:MWL(@"Load earlier messages") target:self action:@selector(loadEarlier:)];
+        _older = [NSButton buttonWithTitle:MWL(@"Import History from iPhone…") target:self action:@selector(openHistoryImport:)];
         _older.font = MWFont(12, NSFontWeightMedium);
         _older.bordered = NO;
         _older.contentTintColor = _accent;
         _older.hidden = YES;
         [self addSubview:_older];
+        _latest=[NSButton buttonWithTitle:MWL(@"Latest") target:self action:@selector(returnToLatest:)];
+        _latest.image=[NSImage imageWithSystemSymbolName:@"arrow.down" accessibilityDescription:nil];
+        _latest.imagePosition=NSImageLeading;
+        _latest.bezelStyle=NSBezelStylePush;
+        _latest.hidden=YES;
+        _latest.toolTip=MWL(@"Return to the latest messages");
+        [self addSubview:_latest];
+        _yearDial=[MWYearDial new];
+        _yearDial.scrollView=_scroll;
+        _yearDial.onSelect=^(long long timestamp){
+            MWTranscript *view=owner;
+            if (view.yearSelection && view.hasHistoryRange) view.yearSelection(timestamp);
+        };
+        [self addSubview:_yearDial];
     }
     return self;
 }
@@ -1672,9 +1716,11 @@ static NSMenuItem *MWMenuAction(NSMenu *menu, NSString *title, NSString *symbol,
 - (void)layout {
     [super layout];
     CGFloat width = MAX(160, floor(_scroll.contentSize.width));
-    if (!NSEqualRects(_older.frame, NSMakeRect((width-184)/2, self.bounds.size.height/2 - 12, 184, 24))) {
-        _older.frame = NSMakeRect((width-184)/2, self.bounds.size.height/2 - 12, 184, 24);
-    }
+    [_yearDial layoutInBounds:self.bounds];
+    _latest.frame=NSMakeRect(round((NSWidth(self.bounds)-108)/2),6,108,34);
+    CGFloat buttonWidth=MIN(width,280);
+    NSRect importFrame=NSMakeRect((width-buttonWidth)/2, self.bounds.size.height/2 - 12, buttonWidth, 24);
+    if (!NSEqualRects(_older.frame,importFrame)) _older.frame=importFrame;
     if (fabs(width - _columnWidth) >= 1 && !_applying) {
         MWTextSelection *saved = [self captureTextSelection];
         BOOL stick = [self atBottom];
@@ -1715,15 +1761,74 @@ static NSMenuItem *MWMenuAction(NSMenu *menu, NSString *title, NSString *symbol,
     }
     [_table scrollRowToVisible:_table.selectedRow];
 }
+- (BOOL)hasHistoryRange { return _historyFirst>0 && _historyLast>=_historyFirst; }
+- (void)setHistoryFirst:(long long)first last:(long long)last {
+    if (first==_historyFirst && last==_historyLast) return;
+    _historyFirst=first;
+    _historyLast=last;
+    [_yearDial setFirstTimestamp:first lastTimestamp:last];
+    [_yearDial layoutInBounds:self.bounds];
+}
+- (void)setBrowsingHistory:(BOOL)browsing {
+    _browsingHistory=browsing;
+    _latest.hidden=!browsing;
+}
+- (void)returnToLatest:(id)sender {
+    if (_yearSelection && self.hasHistoryRange) _yearSelection(0);
+    else [self scrollToBottom];
+}
+- (void)trackVisibleYear {
+    NSInteger row=[_table rowAtPoint:NSMakePoint(1,MAX(0,NSMinY(_table.visibleRect)+.5))];
+    if (row>=0 && (NSUInteger)row<_entries.count)
+        [_yearDial highlightTimestamp:[_entries[row].message[@"timestamp"] longLongValue]];
+}
+- (void)showYearDial {
+    if (!self.hasHistoryRange) return;
+    [self trackVisibleYear];
+    [_yearDial focusDial];
+}
+- (void)positionHistoryAt:(NSString *)identifier {
+    if (_pendingPage) [self showMessages:_pendingPage chat:_chatID];
+    NSNumber *index=_indices[identifier];
+    if (!index) return;
+    _applying=YES;
+    _bottomPending=NO;
+    [self scrollToY:NSMinY([_table rectOfRow:index.integerValue])];
+    _applying=NO;
+    [self trackVisibleYear];
+    [self scheduleWarmup];
+    if (_visibleMessagesChanged) _visibleMessagesChanged();
+}
+- (void)userScrolledOlder:(BOOL)older {
+    if (_applying || !_entries.count) return;
+    if (!_yearDial.hidden) [self trackVisibleYear];
+    if (_pendingPage) return;
+    CGFloat y=NSMinY(_table.visibleRect), threshold=MAX(36,3*NSHeight(_table.visibleRect));
+    if (_browsingHistory || _linkedHistory) {
+        CGFloat remaining=NSMaxY([_table rectOfRow:_entries.count-1])-NSMaxY(_table.visibleRect);
+        if (_pageHistory && (older ? y : remaining)<=threshold) _pageHistory(older);
+    } else if (older && y<=threshold) {
+        if (y<=36) [self requestLocalPage];
+        else [self notify:@"nearTop" message:_entries.firstObject.message value:nil];
+    }
+}
 - (void)historyKey:(NSInteger)key {
-    if (key==119) [self scrollToBottom];
-    if (key==115) { [self scrollToY:0]; [self requestOlder]; }
-    if (key==116 || key==121) [self scrollToY:NSMinY(_table.visibleRect)+(key==116?-1:1)*.92*NSHeight(_table.visibleRect)];
+    if (key==119) [self returnToLatest:nil];
+    if (key==115) {
+        if (self.hasHistoryRange && _yearSelection) _yearSelection(1);
+        else { [self scrollToY:0]; [self requestLocalPage]; }
+    }
+    if (key==116 || key==121) {
+        [self scrollToY:NSMinY(_table.visibleRect)+(key==116?-1:1)*.92*NSHeight(_table.visibleRect)];
+        [self userScrolledOlder:key==116];
+    }
 }
 - (void)jumpToMessage:(NSString *)messageID {
+    if (_pendingPage) [self showMessages:_pendingPage chat:_chatID];
     NSNumber *index = _indices[messageID];
     if (!index) return;
     _applying = YES;
+    _bottomPending = NO;
     [_table selectRowIndexes:[NSIndexSet indexSetWithIndex:index.unsignedIntegerValue] byExtendingSelection:NO];
     NSRect row = [_table rectOfRow:index.integerValue];
     [self scrollToY:NSMidY(row)-_scroll.contentSize.height*.5];
@@ -1902,10 +2007,11 @@ static BOOL MWGrouped(NSDictionary *message, NSDictionary *previous, NSCalendar 
     _snapshot=messages.copy;
     if (languageChanged) {
         _displayLanguage=MWLanguage();
-        _older.title=MWL(@"Load earlier messages");
+        _older.title=MWL(@"Import History from iPhone…");
         [_table setAccessibilityLabel:MWL(@"Messages")];
     }
     if (changedChat) {
+        [_yearDial dismiss];
         [_linkQueue cancelAllOperations];
         [_thumbnails reset];
         _scrollingDown=NO;
@@ -1916,7 +2022,7 @@ static BOOL MWGrouped(NSDictionary *message, NSDictionary *previous, NSCalendar 
         _lastPageRequest = 0;
     }
     _chatID = [chatID copy];
-    _older.hidden = messages.count != 0 || !chatID.length;
+    _older.hidden = !_importHistory || messages.count != 0 || !chatID.length;
     if (!languageChanged && !changedChat && !namesChanged && messages.count==_entries.count && [self updateReceipts:messages]) return;
     MWTextSelection *saved = changedChat ? nil : [self captureTextSelection];
     _applying = YES;
@@ -2052,7 +2158,7 @@ static BOOL MWGrouped(NSDictionary *message, NSDictionary *previous, NSCalendar 
         [_table selectRowIndexes:selection byExtendingSelection:NO];
     }
     BOOL prepended = !changedChat && anchor && _indices[anchor] && [_indices[anchor] integerValue] > first;
-    if (stick && !prepended) [self scrollToBottom];
+    if (stick && !prepended && !(_browsingHistory && anchor && _indices[anchor])) [self scrollToBottom];
     else if (anchor && _indices[anchor]) [self scrollToY:NSMinY([_table rectOfRow:[_indices[anchor] integerValue]]) + offset];
     [self restoreTextSelection:saved];
     if (_spanning) [self refreshRanges];
@@ -2060,7 +2166,7 @@ static BOOL MWGrouped(NSDictionary *message, NSDictionary *previous, NSCalendar 
     [self scheduleWarmup];
 }
 - (void)notify:(NSString *)action message:(NSDictionary *)message value:(id)value {
-    if ([message[@"apple"] boolValue] && ![action isEqual:@"nearTop"] && ![action isEqual:@"older"]) return;
+    if (message[@"linkedChat"] || ([message[@"apple"] boolValue] && ![action isEqual:@"nearTop"])) return;
     if (_action) _action(action, message, value);
 }
 - (NSArray<NSDictionary *> *)visibleMessages {
@@ -2178,18 +2284,22 @@ static BOOL MWGrouped(NSDictionary *message, NSDictionary *previous, NSCalendar 
     _lastScrollY=y;
     [self scheduleWarmup];
     if (!_applying && _visibleMessagesChanged) _visibleMessagesChanged();
-    if (!_applying && !_pendingPage && _entries.count && y<=MAX(36,3*NSHeight(_table.visibleRect)) &&
-        NSApp.currentEvent.type==NSEventTypeScrollWheel && NSApp.currentEvent.scrollingDeltaY>0 && ![self atBottom]) {
-        if (y<=36) [self requestOlder];
-        else [self notify:@"nearTop" message:_entries.firstObject.message value:nil];
-    }
+    // AppKit can route a live gesture directly through the clip view.
+    NSEvent *event=NSApp.currentEvent;
+    if (!_applying && self.hasHistoryRange && event.type==NSEventTypeLeftMouseDragged)
+        [self userScrolledOlder:!_scrollingDown];
+    else if (!_applying && !_scroll.handlingWheel && event.type==NSEventTypeScrollWheel && event.scrollingDeltaY!=0)
+        [self userScrolledOlder:event.scrollingDeltaY>0];
 }
-- (void)loadEarlier:(id)sender { [self requestOlder]; }
-- (void)requestOlder {
-    if (_applying || _pendingPage || !_chatID.length || NSProcessInfo.processInfo.systemUptime - _lastPageRequest < 1.3) return;
+- (void)requestLocalPage {
+    if (_applying || _pendingPage || !_entries.count || NSProcessInfo.processInfo.systemUptime - _lastPageRequest < 1.3) return;
     _lastPageRequest = NSProcessInfo.processInfo.systemUptime;
-    NSDictionary *first = _entries.firstObject.message ?: @{@"chat":_chatID};
-    [self notify:@"older" message:first value:nil];
+    if (_linkedHistory && _pageHistory) { _pageHistory(YES); return; }
+    [self notify:@"nearTop" message:_entries.firstObject.message value:nil];
+}
+- (void)openHistoryImport:(id)sender {
+    if (!_applying && !_pendingPage && _chatID.length && !_entries.count && _importHistory)
+        _importHistory();
 }
 - (void)selectWithModifiers:(NSEvent *)event row:(NSUInteger)row {
     [self clearNativeSelection];

@@ -57,6 +57,10 @@ static BOOL Hex(NSString *s, NSUInteger count) {
     NSSet<NSString *> *_core, *_extra;
     NSMutableSet<NSString *> *_folders;
     NSMutableDictionary<NSString *, MWPart *> *_parts;
+    // iOS checks the manifest against directory listings after the upload.
+    // This in-memory catalogue records completed transfers, including filtered
+    // file IDs. Only _parts can supply bytes or be published for import.
+    NSMutableDictionary<NSString *, NSMutableDictionary<NSString *, NSNumber *> *> *_inventory;
     uint64_t _limit, _charged, _untilCheck;
     BOOL _published;
     NSMutableData *_buffer;
@@ -83,6 +87,7 @@ static BOOL Hex(NSString *s, NSUInteger count) {
     if (!Private(_dir)) return nil;
     _device=udid.copy;
     _parts=[NSMutableDictionary dictionary];
+    _inventory=[NSMutableDictionary dictionary];
     _folders=[NSMutableSet setWithObject:_device];
     _limit=limit;
     _buffer=[NSMutableData dataWithLength:Chunk];
@@ -132,16 +137,31 @@ static BOOL Hex(NSString *s, NSUInteger count) {
     }
 }
 
-- (NSString *)keyForPath:(NSString *)path {
+- (BOOL)hasBackupLayout:(NSString *)path {
     // Both snapshot paths and final sharded paths end in the backup ID.
     // Never use the descriptive device-side name to authorize a write.
     NSString *key=path.lastPathComponent;
-    if (![_core containsObject:key] && ![_extra containsObject:key]) return nil;
     NSString *parent=path.stringByDeletingLastPathComponent;
     if (key.length==40 && [parent.lastPathComponent isEqual:[key substringToIndex:2]])
         parent=parent.stringByDeletingLastPathComponent;
     if ([parent.lastPathComponent isEqual:@"Snapshot"]) parent=parent.stringByDeletingLastPathComponent;
-    return [parent isEqual:_device] ? key : nil;
+    return [parent isEqual:_device];
+}
+
+- (NSString *)keyForPath:(NSString *)path {
+    NSString *key=path.lastPathComponent;
+    return ([_core containsObject:key] || [_extra containsObject:key]) &&
+        [self hasBackupLayout:path] ? key : nil;
+}
+
+- (void)record:(NSString *)path size:(uint64_t)size {
+    NSString *directory=path.stringByDeletingLastPathComponent;
+    NSMutableDictionary *entries=_inventory[directory];
+    if (!entries) {
+        _inventory[directory]=entries=[NSMutableDictionary dictionary];
+        [self rememberParent:path];
+    }
+    entries[path.lastPathComponent]=@(size);
 }
 
 - (BOOL)charge:(uint64_t)n part:(MWPart *)part {
@@ -167,8 +187,10 @@ static BOOL Hex(NSString *s, NSUInteger count) {
     if (p) {
         if (unlinkat(_dir,p.name.UTF8String,0)) return NO;
         _charged-=p.charge;
+        _retainedBytes-=p.size;
         [_parts removeObjectForKey:path];
     }
+    [_inventory[path.stringByDeletingLastPathComponent] removeObjectForKey:path.lastPathComponent];
     return YES;
 }
 
@@ -177,6 +199,7 @@ static BOOL Hex(NSString *s, NSUInteger count) {
     MWPart *part=nil;
     int fd=-1;
     BOOL saved=NO;
+    uint64_t bytes=0;
     if (key) {
         part=[MWPart new];
         part.key=key;
@@ -203,6 +226,10 @@ static BOOL Hex(NSString *s, NSUInteger count) {
                 uint32_t count=MIN(n,Chunk);
                 void *buffer=_buffer.mutableBytes;
                 if (!read(buffer,count)) return NO;
+                if (code==0x0c) {
+                    _payloadBytes+=count;
+                    bytes+=count;
+                }
                 if (part && code==0x0c) {
                     // Charge at least one allocation block for small files.
                     uint64_t size=part.size+count;
@@ -215,6 +242,7 @@ static BOOL Hex(NSString *s, NSUInteger count) {
                         written+=(uint32_t)m;
                     }
                     part.size=size;
+                    _retainedBytes+=count;
                 }
                 n-=count;
             }
@@ -229,15 +257,20 @@ static BOOL Hex(NSString *s, NSUInteger count) {
             fd=-1;
             if (rc) return NO;
             _parts[path]=part;
-            [self rememberParent:path];
             saved=YES;
         }
+        // Never index a descriptive device path, an arbitrary filename or a
+        // partial transfer. An empty regular file still has a directory entry.
+        if (part || (Hex(path.lastPathComponent,40) && [self hasBackupLayout:path]))
+            [self record:path size:bytes];
+        _completedFiles++;
         return YES;
     } @finally {
         if (fd>=0) close(fd);
         if (part && !saved) {
             unlinkat(_dir,part.name.UTF8String,0);
             _charged-=part.charge;
+            _retainedBytes-=part.size;
         }
     }
 }
@@ -285,6 +318,8 @@ static BOOL Hex(NSString *s, NSUInteger count) {
             NSData *info=[NSPropertyListSerialization dataWithPropertyList:meta format:NSPropertyListXMLFormat_v1_0 options:0 error:nil];
             if (!info || !Frame(write,0x0c,info.bytes,(uint32_t)info.length)) return nil;
         } else {
+            if (_inventory[path.stringByDeletingLastPathComponent][path.lastPathComponent])
+                _filteredReadback=YES;
             errors[raw]=@{@"DLFileErrorCode":@(-6),@"DLFileErrorString":@"File not found"};
             if (!Frame(write,6,"File not found",14)) return nil;
             continue;
@@ -297,9 +332,18 @@ static BOOL Hex(NSString *s, NSUInteger count) {
 - (BOOL)relocate:(NSString *)old to:(NSString *)dest copy:(BOOL)copy {
     if ([old isEqual:dest]) return YES;
     MWPart *p=_parts[old];
-    if (![self discard:dest]) return NO;
-    if (!p) return YES; // The phone also moves files discarded on receipt.
+    NSNumber *size=_inventory[old.stringByDeletingLastPathComponent][old.lastPathComponent];
+    if (!p) {
+        // Snapshot moves also apply to files whose contents were discarded.
+        // Never let one replace a retained file or turn into a selected ID.
+        if ([self keyForPath:dest]) return NO;
+        if (!size) return YES;
+        if (![old.lastPathComponent isEqual:dest.lastPathComponent] || ![self hasBackupLayout:dest]) return NO;
+        [self record:dest size:size.unsignedLongLongValue];
+        return copy || [self discard:old];
+    }
     if (![p.key isEqual:[self keyForPath:dest]]) return NO;
+    if (![self discard:dest]) return NO;
     if (copy) {
         MWPart *clone=[MWPart new];
         clone.name=NSUUID.UUID.UUIDString;
@@ -309,10 +353,14 @@ static BOOL Hex(NSString *s, NSUInteger count) {
         // to survive in the working tree consumed by the archive reader.
         if (![self charge:((p.size+4095)&~4095ULL) part:clone] ||
             clonefileat(_dir,p.name.UTF8String,_dir,clone.name.UTF8String,CLONE_NOFOLLOW)) return NO;
+        _retainedBytes+=clone.size;
         p=clone;
-    } else [_parts removeObjectForKey:old];
+    } else {
+        [_parts removeObjectForKey:old];
+        [_inventory[old.stringByDeletingLastPathComponent] removeObjectForKey:old.lastPathComponent];
+    }
     _parts[dest]=p;
-    [self rememberParent:dest];
+    [self record:dest size:p.size];
     return YES;
 }
 
@@ -321,12 +369,18 @@ static BOOL Hex(NSString *s, NSUInteger count) {
     if (![_folders containsObject:old])
         return dest ? [self relocate:old to:dest copy:copy] : [self discard:old];
     NSString *prefix=[old stringByAppendingString:@"/"];
-    for (NSString *key in _parts.allKeys) @autoreleasepool {
-        if (![key hasPrefix:prefix]) continue;
-        if (dest) {
-            NSString *next=[dest stringByAppendingString:[key substringFromIndex:old.length]];
-            if (![self relocate:key to:next copy:copy]) return NO;
-        } else if (![self discard:key]) return NO;
+    if ([old isEqual:dest]) return YES;
+    if ([dest hasPrefix:prefix]) return NO;
+    for (NSString *dir in _inventory.allKeys) @autoreleasepool {
+        if (![dir isEqual:old] && ![dir hasPrefix:prefix]) continue;
+        for (NSString *leaf in _inventory[dir].allKeys) @autoreleasepool {
+            NSString *key=[dir stringByAppendingPathComponent:leaf];
+            if (dest) {
+                NSString *next=[dest stringByAppendingString:[key substringFromIndex:old.length]];
+                if (![self relocate:key to:next copy:copy]) return NO;
+            } else if (![self discard:key]) return NO;
+        }
+        if (!copy) [_inventory removeObjectForKey:dir];
     }
     for (NSString *key in _folders.allObjects) {
         if (![key hasPrefix:prefix] && ![key isEqual:old]) continue;
@@ -360,10 +414,9 @@ static BOOL Hex(NSString *s, NSUInteger count) {
         for (NSString *dir in _folders)
             if (dir.length && [dir.stringByDeletingLastPathComponent isEqual:path])
                 list[dir.lastPathComponent]=@{@"DLFileType":@"DLFileTypeDirectory",@"DLFileSize":@0,@"DLFileModificationDate":now};
-        for (NSString *key in _parts) @autoreleasepool {
-            if ([key.stringByDeletingLastPathComponent isEqual:path])
-                list[key.lastPathComponent]=@{@"DLFileType":@"DLFileTypeRegular",@"DLFileSize":@(_parts[key].size),@"DLFileModificationDate":now};
-        }
+        NSDictionary *entries=_inventory[path];
+        for (NSString *leaf in entries)
+            list[leaf]=@{@"DLFileType":@"DLFileTypeRegular",@"DLFileSize":entries[leaf],@"DLFileModificationDate":now};
         return list;
     }
     if ([op isEqual:@"DLMessageMoveFiles"] || [op isEqual:@"DLMessageMoveItems"]) {
@@ -418,6 +471,7 @@ static BOOL Hex(NSString *s, NSUInteger count) {
         if (rc) return NO;
     }
     _published=YES;
+    _inventory=nil;
     return YES;
 }
 @end

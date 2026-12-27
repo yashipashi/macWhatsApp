@@ -1,4 +1,4 @@
-//! Local iPhone snapshot ingestion. These jobs run on the same owner of the
+//! Local history queries and iPhone snapshot ingestion on the owner of the
 //! encrypted archive as wireless history. No network send or read callbacks.
 use super::{Content, Delivery, Media, Message, Worker};
 use serde_json::{Value, json};
@@ -156,6 +156,11 @@ impl Worker {
         if op == "begin" {
             return json!({"session":self.account_session});
         }
+        if matches!(op, "historyBounds" | "historyPage" | "sharedPage") {
+            return self
+                .mac_history_request(&request)
+                .unwrap_or_else(|_| json!({"error":"archive"}));
+        }
         if op == "finish" {
             self.emit_chats();
             return json!({"ok":true});
@@ -181,6 +186,99 @@ impl Worker {
         }
         self.mac_phone_page(rows, op == "apply")
             .unwrap_or_else(|_| json!({"error":"archive"}))
+    }
+
+    fn mac_history_request(&self, request: &Value) -> crate::archive::Result<Value> {
+        let chat = field(request, "chat");
+        if chat.is_empty() {
+            return Ok(json!({"error":"format"}));
+        }
+        if self.archive.mac_phone_protected(chat)? {
+            return Ok(json!({"error":"privacy"}));
+        }
+        if field(request, "op") == "historyBounds" {
+            let (first, last) = self.archive.mac_history_bounds(chat)?;
+            return Ok(json!({"first":first,"last":last}));
+        }
+        let Some(limit @ 1..=256) = request.get("limit").map_or(Some(100), Value::as_u64) else {
+            return Ok(json!({"error":"format"}));
+        };
+        if field(request, "op") == "sharedPage" {
+            return self.mac_shared_request(request, chat, limit as usize);
+        }
+        let (Some(at), Some(older)) = (request["at"].as_i64(), request["older"].as_bool()) else {
+            return Ok(json!({"error":"format"}));
+        };
+        let cursor = request["cursor"].as_str();
+        if at < 0 || (!request["cursor"].is_null() && cursor.is_none_or(str::is_empty)) {
+            return Ok(json!({"error":"format"}));
+        }
+        let (mut messages, more) =
+            self.archive
+                .mac_history_page(chat, at, older, cursor, limit as usize)?;
+        for message in &mut messages {
+            self.polish(message);
+        }
+        Ok(json!({"messages":crate::mac_bridge::messages(messages),"more":more}))
+    }
+
+    fn mac_shared_request(
+        &self,
+        request: &Value,
+        chat: &str,
+        limit: usize,
+    ) -> crate::archive::Result<Value> {
+        let section = field(request, "section");
+        if !matches!(section, "media" | "docs" | "links") {
+            return Ok(json!({"error":"format"}));
+        }
+        let Some(older) = request.get("older").map_or(Some(true), Value::as_bool) else {
+            return Ok(json!({"error":"format"}));
+        };
+        let at = match request.get("at") {
+            None => None,
+            Some(value) => match value.as_i64() {
+                Some(t @ 0..) => Some(t),
+                _ => return Ok(json!({"error":"format"})),
+            },
+        };
+        // Use an inclusive next position, never a result offset. New arrivals
+        // above the cursor cannot shift subsequent pages or repeat older rows.
+        // At a date jump the entire boundary second belongs to the newer side.
+        let start = if request["cursor"].is_null() {
+            if older {
+                (at.map_or(i64::MAX, |t| t - 1), i64::MAX, 0)
+            } else {
+                (at.unwrap_or(i64::MIN), i64::MIN, 0)
+            }
+        } else {
+            let cursor = field(request, "cursor");
+            match serde_json::from_str::<(&str, &str, bool, (i64, i64, usize))>(cursor) {
+                Ok((jid, category, backward, key))
+                    if jid == chat && category == section && backward == older =>
+                {
+                    key
+                }
+                _ => return Ok(json!({"error":"format"})),
+            }
+        };
+        let posters = request["posters"].as_bool().unwrap_or(false);
+        let page = self
+            .archive
+            .mac_shared_page(chat, section, start, older, limit, posters)?;
+        let items = if section == "links" {
+            page.links.into_iter().map(|link| json!({
+                "message":link.message,"timestamp":link.timestamp,"url":link.url,"title":link.title
+            })).collect()
+        } else {
+            crate::mac_bridge::messages(page.messages)
+        };
+        let mut result = json!({"more":page.next.is_some()});
+        result["items"] = Value::Array(items);
+        if let Some(next) = page.next {
+            result["cursor"] = Value::String(json!([chat, section, older, next]).to_string());
+        }
+        Ok(result)
     }
 
     fn mac_phone_page(&self, rows: &[Value], write: bool) -> crate::archive::Result<Value> {
@@ -321,6 +419,269 @@ mod tests {
     fn row(id: &str) -> Value {
         json!({"id":id,"kind":"text","title":"Sample","chat":PEER,"text":"שלום","fromMe":false,"ts":1700000000})
     }
+
+    #[test]
+    fn shared_sections_continue_beyond_500_and_inside_one_link_message() {
+        let (mut w, events, _, _) = worker();
+        w.chat_export.allowed = true;
+        w.archive.ensure_chat("sample", "Sample").unwrap();
+        w.archive.execute_for_tests(
+            "WITH RECURSIVE series(n) AS
+                 (SELECT 1 UNION ALL SELECT n+1 FROM series WHERE n<603)
+             INSERT INTO messages(chat,id,sender,from_me,timestamp,content,thumbnail)
+             SELECT 'sample','m'||n,'sender',0,100,
+                    json_object('kind',CASE WHEN n%2=1 THEN 'image' ELSE 'video' END,
+                                'gif',json('false'),'caption','clip '||n,
+                                'media',json_object('size',50,'mime','image/jpeg',
+                                    'path',CASE WHEN n<>603 THEN 'fixture.jpg' END)),X'FFD8FF'
+             FROM series;
+             INSERT INTO messages(chat,id,sender,from_me,timestamp,content)
+             SELECT chat,'d'||substr(id,2),sender,from_me,timestamp,
+                    json_object('kind','document','file_name','sample.pdf',
+                                'media',json_object('size',11,'mime','application/pdf'))
+             FROM messages WHERE id LIKE 'm%' ORDER BY rowid;
+             INSERT INTO messages(chat,id,sender,from_me,timestamp,content)
+             SELECT chat,'l'||substr(id,2),sender,from_me,timestamp,
+                    json_object('kind','text','text','https://example.org/one https://example.org/two')
+             FROM messages WHERE id LIKE 'm%' ORDER BY rowid;"
+        );
+        for section in ["media", "docs", "links"] {
+            let mut request = json!({"op":"sharedPage","session":0,"account":w.me(),"chat":"sample",
+                "section":section,"limit":99,"posters":true});
+            let mut seen = 0;
+            loop {
+                let result = w.mac_phone_request(request.clone());
+                let items = result["items"].as_array().unwrap();
+                assert!(items.len() <= 99);
+                for item in items {
+                    match section {
+                        "links" => {
+                            assert_eq!(item["message"], format!("l{}", 603 - seen / 2));
+                            assert_eq!(
+                                item["url"],
+                                if seen % 2 == 0 {
+                                    "https://example.org/one"
+                                } else {
+                                    "https://example.org/two"
+                                }
+                            );
+                        }
+                        "docs" => {
+                            assert_eq!(item["id"], format!("d{}", 603 - seen));
+                            assert_eq!(item["content"]["file_name"], "sample.pdf");
+                        }
+                        _ => {
+                            assert_eq!(item["id"], format!("m{}", 603 - seen));
+                            if seen == 0 {
+                                assert_eq!(item["poster"], "/9j/");
+                            } else {
+                                assert_eq!(item["content"]["media"]["path"], "fixture.jpg");
+                                assert!(item.get("poster").is_none());
+                            }
+                        }
+                    }
+                    seen += 1;
+                }
+                if result["more"] == false {
+                    assert!(result.get("cursor").is_none());
+                    break;
+                }
+                assert_ne!(request["cursor"], result["cursor"]);
+                request["cursor"] = result["cursor"].clone();
+                if seen == 99 {
+                    // A new arrival in the same second cannot shift page two.
+                    w.archive.execute_for_tests("INSERT INTO messages(chat,id,sender,from_me,timestamp,content)
+                        SELECT chat,'new-'||id,sender,from_me,timestamp,content FROM messages WHERE id='m1'
+                        ON CONFLICT DO NOTHING;");
+                }
+            }
+            assert_eq!(seen, if section == "links" { 1206 } else { 603 });
+        }
+        assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn shared_date_jump_partitions_all_sections_including_row_and_link_ties() {
+        let (mut w, events, _, _) = worker();
+        w.chat_export.allowed = true;
+        w.archive.ensure_chat("sample", "Sample").unwrap();
+        w.archive.execute_for_tests(
+            "WITH series(n,t) AS (VALUES(1,100),(2,200),(3,200),(4,300))
+             INSERT INTO messages(chat,id,sender,from_me,timestamp,content)
+             SELECT 'sample','m'||n,'sender',0,t,
+                    json_object('kind','image','caption','photo',
+                                'media',json_object('size',50,'mime','image/jpeg'))
+             FROM series;
+             INSERT INTO messages(chat,id,sender,from_me,timestamp,content)
+             SELECT chat,'d'||substr(id,2),sender,from_me,timestamp,
+                    json_object('kind','document','file_name','sample.pdf',
+                                'media',json_object('size',11,'mime','application/pdf'))
+             FROM messages WHERE id LIKE 'm%' ORDER BY rowid;
+             INSERT INTO messages(chat,id,sender,from_me,timestamp,content)
+             SELECT chat,'l'||substr(id,2),sender,from_me,timestamp,
+                    json_object('kind','text','text','https://example.org/one https://example.org/two')
+             FROM messages WHERE id LIKE 'm%' ORDER BY rowid;"
+        );
+        for section in ["media", "docs", "links"] {
+            let mut collect = |older: bool, at: Option<i64>| {
+                let mut query = json!({"op":"sharedPage","session":0,"account":w.me(),"chat":"sample",
+                    "section":section,"older":older,"limit":1});
+                if let Some(t) = at {
+                    query["at"] = json!(t);
+                }
+                let mut out = Vec::new();
+                loop {
+                    let result = w.mac_phone_request(query.clone());
+                    let items = result["items"].as_array().unwrap();
+                    out.extend(items.iter().cloned());
+                    assert!(items.len() <= 1 && out.len() <= 8);
+                    if result["more"] == false {
+                        return out;
+                    }
+                    assert_ne!(result["cursor"], query["cursor"]);
+                    query["cursor"] = result["cursor"].clone();
+                }
+            };
+            let all = collect(true, None);
+            let per_message = if section == "links" { 2 } else { 1 };
+            assert_eq!(all.len(), 4 * per_message);
+            let mut forward = collect(false, None);
+            forward.reverse();
+            assert_eq!(forward, all);
+            let mut newer = collect(false, Some(200));
+            let older = collect(true, Some(200));
+            assert_eq!(newer.len(), 3 * per_message);
+            assert_eq!(older.len(), per_message);
+            newer.reverse();
+            newer.extend(older);
+            assert_eq!(newer, all);
+            assert!(collect(true, Some(0)).is_empty());
+            assert!(collect(false, Some(301)).is_empty());
+        }
+        assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn shared_sparse_pages_advance_and_never_reuse_a_private_cursor() {
+        let (mut w, _, _, _) = worker();
+        w.chat_export.allowed = true;
+        w.archive.ensure_chat("sample", "Sample").unwrap();
+        w.archive.execute_for_tests(
+            "WITH RECURSIVE series(n) AS
+                 (SELECT 1 UNION ALL SELECT n+1 FROM series WHERE n<4100)
+             INSERT INTO messages(chat,id,sender,from_me,timestamp,content)
+             SELECT 'sample',CAST(n AS TEXT),'sender',0,n,
+                    json_object('kind','text','text',CASE WHEN n=1 THEN 'https://example.org/end' ELSE 'plain' END)
+             FROM series;"
+        );
+        let mut query = json!({"op":"sharedPage","session":0,"account":w.me(),"chat":"sample","section":"links"});
+        for _ in 0..2 {
+            let result = w.mac_phone_request(query.clone());
+            assert_eq!(result["items"], json!([]));
+            assert_eq!(result["more"], true);
+            assert_ne!(result["cursor"], query["cursor"]);
+            query["cursor"] = result["cursor"].clone();
+        }
+        let result = w.mac_phone_request(query.clone());
+        assert_eq!(result["items"][0]["message"], "1");
+        assert_eq!(result["more"], false);
+        let mut wrong = query.clone();
+        wrong["section"] = json!("docs");
+        assert_eq!(w.mac_phone_request(wrong)["error"], "format");
+        for (key, value) in [
+            ("older", json!(false)),
+            ("older", json!("false")),
+            ("at", json!(-1)),
+        ] {
+            let mut wrong = query.clone();
+            wrong[key] = value;
+            assert_eq!(w.mac_phone_request(wrong)["error"], "format");
+        }
+        let mut forward = json!({"op":"sharedPage","session":0,"account":w.me(),"chat":"sample",
+            "section":"links","older":false,"at":2,"limit":1});
+        for more in [true, true, false] {
+            let result = w.mac_phone_request(forward.clone());
+            assert_eq!(result["items"], json!([]));
+            assert_eq!(result["more"], more);
+            assert_ne!(result["cursor"], forward["cursor"]);
+            forward["cursor"] = result["cursor"].clone();
+        }
+        w.archive.set_locked("sample", true).unwrap();
+        assert_eq!(w.mac_phone_request(query.clone())["error"], "privacy");
+        w.account_session += 1;
+        assert_eq!(w.mac_phone_request(query)["error"], "account");
+    }
+
+    #[test]
+    fn date_pages_seek_in_both_directions_preserve_ties_and_recheck_access() {
+        let (mut w, events, _, _) = worker();
+        w.chat_export.allowed = true;
+        let bounds = json!({"op":"historyBounds","session":0,"account":w.me(),"chat":PEER});
+        assert_eq!(
+            w.mac_phone_request(bounds.clone()),
+            json!({"first":0,"last":0})
+        );
+        let mut before = row("before");
+        before["ts"] = json!(1000);
+        let mut after = row("after");
+        after["ts"] = json!(1800000000);
+        let mut imported = row("middle");
+        imported["sourceRow"] = json!(37);
+        let mut other = row("before");
+        other["ts"] = json!(50);
+        other["chat"] = json!("42@g.us");
+        w.mac_phone_page(&[other, row("z"), before, imported, row("a"), after], true)
+            .unwrap();
+        assert_eq!(
+            w.mac_phone_request(bounds.clone()),
+            json!({"first":1000,"last":1800000000})
+        );
+        let mut request = json!({"op":"historyPage","session":0,"account":w.me(),"chat":PEER,
+            "at":1700000000,"older":false,"limit":2});
+        let check = |result: Value, ids: &[&str], more: bool| {
+            let messages = result["messages"].as_array().unwrap();
+            assert_eq!(
+                messages.iter().map(|m| field(m, "id")).collect::<Vec<_>>(),
+                ids
+            );
+            assert!(
+                messages
+                    .iter()
+                    .all(|m| m["chat"] == PEER && m["content"]["text"] == "שלום")
+            );
+            assert_eq!(result["more"], more);
+        };
+        check(w.mac_phone_request(request.clone()), &["middle", "z"], true);
+        request["cursor"] = json!("z");
+        check(w.mac_phone_request(request.clone()), &["a", "after"], false);
+        request["older"] = json!(true);
+        check(
+            w.mac_phone_request(request.clone()),
+            &["before", "middle"],
+            false,
+        );
+        request["cursor"] = json!("a");
+        check(w.mac_phone_request(request.clone()), &["middle", "z"], true);
+        request["cursor"] = Value::Null;
+        check(w.mac_phone_request(request.clone()), &["before"], false);
+        request["at"] = json!(1000);
+        check(w.mac_phone_request(request.clone()), &[], false);
+        request["limit"] = json!(257);
+        assert_eq!(w.mac_phone_request(request.clone())["error"], "format");
+        request["limit"] = json!(1);
+        w.archive.set_locked(PEER, true).unwrap();
+        assert_eq!(w.mac_phone_request(request.clone())["error"], "privacy");
+        assert_eq!(w.mac_phone_request(bounds.clone())["error"], "privacy");
+        w.archive.set_locked(PEER, false).unwrap();
+        w.chat_export.allowed = false;
+        assert_eq!(w.mac_phone_request(request.clone())["error"], "account");
+        w.chat_export.allowed = true;
+        w.account_session += 1;
+        assert_eq!(w.mac_phone_request(request)["error"], "account");
+        assert_eq!(w.mac_phone_request(bounds)["error"], "account");
+        assert!(events.try_recv().is_err());
+    }
+
     #[test]
     fn preview_merge_wireless_replay_tombstones_and_account_isolation() {
         let (mut w, events, _, _) = worker();

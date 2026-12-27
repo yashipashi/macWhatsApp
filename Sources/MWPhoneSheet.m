@@ -10,6 +10,11 @@ static NSString *Bytes(unsigned long long n) {
 static NSString *Count(NSUInteger n) {
     return [NSNumberFormatter localizedStringFromNumber:@(n) numberStyle:NSNumberFormatterDecimalStyle];
 }
+static NSString *MWElapsed(NSTimeInterval seconds) {
+    NSInteger value=(NSInteger)MAX(0,seconds);
+    if (value>=3600) return [NSString stringWithFormat:@"%ld:%02ld:%02ld",value/3600,value/60%60,value%60];
+    return [NSString stringWithFormat:@"%ld:%02ld",value/60,value%60];
+}
 
 // A sheet belongs to the exact linked account and engine that opened it.
 // Only UI work occurs on the main queue. The serial queue owns the snapshot,
@@ -27,7 +32,13 @@ static NSString *Count(NSUInteger n) {
     NSPanel *_panel;
     NSOpenPanel *_picker;
     NSTextField *_headline,*_detail,*_status;
+    NSTextField *_activity,*_percentage,*_timing;
     NSProgressIndicator *_progress;
+    NSTimer *_transferTimer;
+    NSTimeInterval _started,_lastData,_sampleTime;
+    uint64_t _readBytes,_files,_keptBytes,_sampleBytes,_rate;
+    NSUInteger _processed,_plannedItems;
+    BOOL _finishingImport;
     NSButton *_primary,*_alternative,*_cancel,*_verify;
     NSSecureTextField *_password;
     NSString *_phone;
@@ -51,11 +62,24 @@ static NSString *Count(NSUInteger n) {
         _usb=[MWPhoneUSB new];
         _work=dispatch_queue_create("org.macWhatsApp.iphone",DISPATCH_QUEUE_SERIAL);
         __weak MWPhoneSheet *weak=self;
+        _usb.transferProgress=^(uint64_t bytes,uint64_t files,uint64_t kept,NSInteger percent){
+            dispatch_async(dispatch_get_main_queue(),^{
+                [weak received:bytes files:files kept:kept percent:percent at:NSProcessInfo.processInfo.systemUptime];
+            });
+        };
         _import.progress=^(NSUInteger current,NSUInteger total){
             dispatch_async(dispatch_get_main_queue(),^{
                 MWPhoneSheet *s=weak;
-                if (!s || s.cancelled) return;
+                if (!s || s.cancelled || s->_committing) return;
                 s->_status.stringValue=[NSString stringWithFormat:@"%@ messages checked",Count(current)];
+            });
+        };
+        _import.commitProgress=^(NSUInteger processed,NSUInteger total,NSUInteger imported,NSUInteger copied,BOOL finishing){
+            // Capture the batch result on the serial queue. The import may
+            // have moved to another batch when the main queue draws this.
+            dispatch_async(dispatch_get_main_queue(),^{
+                [weak processed:processed total:total imported:imported copied:copied
+                      finishing:finishing at:NSProcessInfo.processInfo.systemUptime];
             });
         };
     }
@@ -98,7 +122,21 @@ static NSString *Count(NSUInteger n) {
     [v addSubview:_verify];
     _progress=[[NSProgressIndicator alloc] initWithFrame:NSMakeRect(28,91,462,14)];
     _progress.indeterminate=YES;
+    _progress.minValue=0;
+    _progress.maxValue=100;
     [v addSubview:_progress];
+    _activity=MWLabel(@"",13,NSFontWeightMedium);
+    _activity.frame=NSMakeRect(28,110,404,22);
+    [v addSubview:_activity];
+    _percentage=MWLabel(@"",13,NSFontWeightMedium);
+    _percentage.frame=NSMakeRect(432,110,58,22);
+    _percentage.alignment=NSTextAlignmentRight;
+    _percentage.font=[NSFont monospacedDigitSystemFontOfSize:13 weight:NSFontWeightMedium];
+    [v addSubview:_percentage];
+    _timing=MWLabel(@"",12,NSFontWeightRegular);
+    _timing.textColor=NSColor.secondaryLabelColor;
+    _timing.frame=NSMakeRect(28,140,462,20);
+    [v addSubview:_timing];
     _primary=[NSButton buttonWithTitle:@"" target:self action:NULL];
     _alternative=[NSButton buttonWithTitle:MWL(@"Choose Finder Backup…") target:self action:@selector(choose:)];
     _cancel=[NSButton buttonWithTitle:MWL(@"Cancel") target:self action:@selector(cancel:)];
@@ -114,6 +152,7 @@ static NSString *Count(NSUInteger n) {
     }];
 }
 - (void)page:(NSString *)title text:(NSString *)text button:(NSString *)button action:(SEL)action {
+    [self stopTransferDisplay];
     _headline.stringValue=MWL(title);
     _detail.stringValue=text;
     _status.stringValue=@"";
@@ -127,8 +166,81 @@ static NSString *Count(NSUInteger n) {
     _password.hidden=YES; _password.stringValue=@"";
     _verify.hidden=YES;
     _progress.hidden=button!=nil;
-    if (_progress.hidden) [_progress stopAnimation:nil];
-    else [_progress startAnimation:nil];
+    if (!_progress.hidden) [_progress startAnimation:nil];
+}
+- (void)stopTransferDisplay {
+    [_transferTimer invalidate];
+    _transferTimer=nil;
+    _activity.hidden=YES;
+    _percentage.hidden=YES;
+    _timing.hidden=YES;
+    _detail.frame=NSMakeRect(28,111,462,122);
+    [_progress stopAnimation:nil];
+    _progress.doubleValue=0;
+    _progress.indeterminate=YES;
+}
+- (void)beginTransferDisplay {
+    _detail.frame=NSMakeRect(28,145,462,88);
+    _activity.hidden=NO;
+    _activity.stringValue=@"Checking the USB connection…";
+    _percentage.stringValue=@"";
+    _started=_lastData=_sampleTime=NSProcessInfo.processInfo.systemUptime;
+    _readBytes=_files=_keptBytes=_sampleBytes=_rate=0;
+    __weak MWPhoneSheet *weak=self;
+    _transferTimer=[NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer *timer){
+        [weak updateTransferStatus:NSProcessInfo.processInfo.systemUptime];
+    }];
+    [self updateTransferStatus:_started];
+}
+- (void)updateTransferStatus:(NSTimeInterval)now {
+    if (!_transferTimer || self.cancelled) return;
+    NSMutableArray *parts=[NSMutableArray arrayWithObject:[MWElapsed(now-_started) stringByAppendingString:@" elapsed"]];
+    NSTimeInterval quiet=now-_lastData;
+    if (quiet>=20) {
+        [parts addObject:(_readBytes || _files) ?
+            [NSString stringWithFormat:@"No new file data for %@",MWElapsed(quiet)] : @"Waiting for data from iPhone"];
+    } else if (_rate && quiet<4) {
+        [parts addObject:[Bytes(_rate) stringByAppendingString:@"/s"]];
+    }
+    if (_readBytes || _files)
+        [parts addObject:[NSString stringWithFormat:@"%@ kept on Mac",_keptBytes ? Bytes(_keptBytes) : @"0 bytes"]];
+    _status.stringValue=[parts componentsJoinedByString:@"  ·  "];
+}
+- (void)received:(uint64_t)bytes files:(uint64_t)files kept:(uint64_t)kept percent:(NSInteger)percent at:(NSTimeInterval)now {
+    if (!_transferTimer || self.cancelled || _committing) return;
+    // Counts include discarded payloads. Only the phone can estimate the
+    // fraction of its entire backup that has already crossed the cable.
+    if (percent>0 && percent<=100 && percent>_progress.doubleValue) {
+        if (_progress.indeterminate) {
+            [_progress stopAnimation:nil];
+            _progress.indeterminate=NO;
+        }
+        _progress.doubleValue=percent;
+        _percentage.stringValue=[NSString stringWithFormat:@"%ld%%",percent];
+        _percentage.hidden=NO;
+        if (percent==100)
+            _detail.stringValue=@"Keep your iPhone connected. The phone still needs to confirm the transfer before macWhatsApp can check the history.";
+    }
+    if (bytes>_readBytes || files>_files) {
+        if (now-_sampleTime>=1) {
+            _rate=(bytes-_sampleBytes)/(now-_sampleTime);
+            _sampleTime=now;
+            _sampleBytes=bytes;
+        }
+        _lastData=now;
+    }
+    _readBytes=bytes; _files=files; _keptBytes=kept;
+    if (bytes || files) {
+        _activity.stringValue=[NSString stringWithFormat:@"%@ read  ·  %@ %@",bytes ? Bytes(bytes) : @"0 bytes",
+            Count(files),files==1 ? @"file" : @"files"];
+    } else if (percent>0) _activity.stringValue=@"Reading iPhone…";
+    [self updateTransferStatus:now];
+}
+- (void)transferStage:(NSString *)status {
+    dispatch_async(dispatch_get_main_queue(),^{
+        if (self->_transferTimer && !self.cancelled && !self->_readBytes && !self->_files)
+            self->_activity.stringValue=status;
+    });
 }
 - (void)introduction {
     BOOL usb=MWPhoneUSB.available;
@@ -198,10 +310,11 @@ static NSString *Count(NSUInteger n) {
 }
 - (void)testUSB:(id)sender {
     [self page:@"Testing the USB transfer…" text:@"Keep your iPhone connected and approve the backup on the phone if asked. This test reads a small sample of the backup stream. It removes its temporary files and never imports messages." button:nil action:NULL];
+    [self beginTransferDisplay];
     dispatch_async(_work,^{ @autoreleasepool {
         NSError *error=nil;
         BOOL success=[self->_usb testUSBWithProgress:^(NSString *status){
-            dispatch_async(dispatch_get_main_queue(),^{ if (!self.cancelled) self->_status.stringValue=status; });
+            [self transferStage:status];
         } error:&error];
         dispatch_async(dispatch_get_main_queue(),^{
             if (!self.cancelled) [self usbResult:success ? nil : (error ?: [NSError errorWithDomain:MWPhoneImportDomain code:1 userInfo:@{NSLocalizedDescriptionKey:@"The USB test stopped."}])];
@@ -212,14 +325,18 @@ static NSString *Count(NSUInteger n) {
     _import.selectiveUSB=YES;
     [self transfer:@[]];
 }
-- (void)transfer:(NSArray<NSString *> *)ids {
-    [self page:ids.count ? @"Getting WhatsApp attachments…" : @"Scanning for WhatsApp history…"
-        text:@"Keep the cable connected and enter the passcode on your iPhone if asked. Reading a full backup stream may take a while. Files from other apps are discarded as they arrive. Cancel to remove temporary files."
+- (void)showUSBScan:(BOOL)media {
+    [self page:media ? @"Getting WhatsApp attachments…" : @"Scanning for WhatsApp history…"
+        text:@"Keep your iPhone connected and enter its passcode if asked. The scan reads the full backup and discards unrelated files. The iPhone’s estimate may pause while data is flowing. Cancel removes temporary files."
         button:nil action:NULL];
+    [self beginTransferDisplay];
+}
+- (void)transfer:(NSArray<NSString *> *)ids {
+    [self showUSBScan:ids.count>0];
     dispatch_async(_work,^{ @autoreleasepool {
         NSError *error=nil;
         void (^progress)(NSString *)=^(NSString *status){
-            dispatch_async(dispatch_get_main_queue(),^{ if (!self.cancelled) self->_status.stringValue=status; });
+            [self transferStage:status];
         };
         NSURL *url=ids.count ? [self->_usb collectMedia:ids progress:progress error:&error] :
             [self->_usb createBackupWithProgress:progress error:&error];
@@ -358,11 +475,64 @@ static NSString *Count(NSUInteger n) {
     if (!room) { _cancel.hidden=YES; [self cleanup]; }
 }
 - (void)verified:(id)sender { _primary.enabled=_verify.state==NSControlStateValueOn; }
+- (void)updateImportTime:(NSTimeInterval)now {
+    if (!_transferTimer || !_committing || self.cancelled) return;
+    NSString *time=[MWElapsed(now-_started) stringByAppendingString:@" elapsed"];
+    // Attachment sizes can vary considerably. Wait for a meaningful sample
+    // and drop the estimate when batches stop arriving or the archive refreshes.
+    NSTimeInterval sample=_lastData-_started;
+    if (!_finishingImport && _processed && _processed<_plannedItems &&
+        sample>=8 && now-_lastData<15 && _progress.doubleValue>=1) {
+        double remaining=sample*(_plannedItems-_processed)/_processed;
+        NSString *estimate=remaining<60 ? @"Under a minute left" :
+            [NSString stringWithFormat:@"About %.0f min left",round(remaining/60)];
+        time=[time stringByAppendingFormat:@"  ·  %@",estimate];
+    }
+    _timing.stringValue=time;
+}
+- (void)processed:(NSUInteger)processed total:(NSUInteger)total imported:(NSUInteger)imported
+           copied:(NSUInteger)copied finishing:(BOOL)finishing at:(NSTimeInterval)now {
+    if (!_transferTimer || !_committing || self.cancelled || _finishingImport) return;
+    if (processed>_processed) _lastData=now;
+    _processed=processed;
+    _plannedItems=total;
+    _finishingImport=finishing;
+    double percent=total ? 100.0*processed/total : 0;
+    _progress.doubleValue=percent;
+    _percentage.stringValue=[NSString stringWithFormat:@"%ld%%",(long)percent];
+    _activity.stringValue=[NSString stringWithFormat:@"%@ of %@ %@ processed",Count(processed),Count(total),
+        total==1 ? @"record" : @"records"];
+    _status.stringValue=[NSString stringWithFormat:@"Saved %@ %@ and %@ %@",Count(imported),
+        imported==1 ? @"message" : @"messages",Count(copied),copied==1 ? @"attachment" : @"attachments"];
+    if (finishing) {
+        _headline.stringValue=MWL(@"Finishing import…");
+        _detail.stringValue=@"Updating conversations and removing temporary files. You can leave your iPhone disconnected.";
+    }
+    [self updateImportTime:now];
+}
+- (void)showImportProgress {
+    _committing=YES;
+    [self page:@"Importing history…" text:@"You can disconnect your iPhone. Stopping keeps messages and attachments already saved on this Mac. You can import again without duplicating messages." button:nil action:NULL];
+    _cancel.title=MWL(@"Stop");
+    _detail.frame=NSMakeRect(28,167,462,66);
+    _activity.hidden=_percentage.hidden=_timing.hidden=NO;
+    _activity.stringValue=@"Preparing import…";
+    _percentage.stringValue=@"0%";
+    [_progress stopAnimation:nil];
+    _progress.indeterminate=NO;
+    _progress.doubleValue=0;
+    _started=_lastData=NSProcessInfo.processInfo.systemUptime;
+    _processed=_plannedItems=0;
+    _finishingImport=NO;
+    __weak MWPhoneSheet *weak=self;
+    _transferTimer=[NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer *timer){
+        [weak updateImportTime:NSProcessInfo.processInfo.systemUptime];
+    }];
+    [self updateImportTime:_started];
+}
 - (void)commit:(id)sender {
     if (!_primary.enabled || _committing || self.cancelled) return;
-    _committing=YES;
-    [self page:@"Importing history…" text:@"You can keep the iPhone disconnected. Stopping keeps the batches already saved on this Mac. You can run the import again without duplicating messages." button:nil action:NULL];
-    _cancel.title=MWL(@"Stop");
+    [self showImportProgress];
     dispatch_async(_work,^{ @autoreleasepool {
         NSError *error=nil;
         BOOL ok=[self->_import commit:&error];
@@ -388,7 +558,7 @@ static NSString *Count(NSUInteger n) {
     _closed=YES;
     [_import cancel]; [_usb cancel]; [_picker cancel:nil];
     _password.stringValue=@"";
-    [_progress stopAnimation:nil];
+    [self stopTransferDisplay];
     if (_parent.attachedSheet==_panel) [_parent endSheet:_panel returnCode:NSModalResponseCancel];
     dispatch_async(_work,^{
         [self dispose];
@@ -423,8 +593,10 @@ static NSString *Count(NSUInteger n) {
         MWApp *app=weak;
         if (!app) return;
         app->_phoneImport=nil;
-        if (changed && app->_active==account && !app->_locked && app->_store.selection)
+        if (changed && app->_active==account && !app->_locked && app->_store.selection) {
+            [app resetYearHistory];
             [app send:@{@"type":@"LoadChat",@"chat":app->_store.selection}];
+        }
         if (app->_quitAfterPhoneImport) [NSApp replyToApplicationShouldTerminate:YES];
         else if (app->_active!=account) [app offerPhoneImport];
     };

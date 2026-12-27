@@ -122,12 +122,15 @@ static NSDictionary *Unavailable(NSString *label) {
 
 // Keep the database page in units of whole Messages records. Attachments
 // expand into individual bubbles only after both stores have been paged.
-static NSArray<NSDictionary *> *BodyParts(sqlite3_stmt *s, sqlite3_stmt *attachments, NSURL *folder, BOOL *failed) {
+static NSString *MessageBody(sqlite3_stmt *s) {
     NSString *text=Text(s,3,1024*1024);
     if (!text.length) text=AttributedText(s,4) ?: @"";
     NSString *subject=Text(s,5,8192);
     if (subject.length) text=text.length ? [NSString stringWithFormat:@"%@\n%@",subject,text] : subject;
-    NSArray<NSString *> *runs=[text componentsSeparatedByString:@"\uFFFC"];
+    return text;
+}
+
+static NSArray<NSDictionary *> *BodyParts(sqlite3_stmt *s, sqlite3_stmt *attachments, NSURL *folder, BOOL *failed, NSString *section) {
     NSMutableArray<NSDictionary *> *items=[NSMutableArray array];
     BOOL hiddenPreview=NO;
     if (attachments) {
@@ -144,6 +147,13 @@ static NSArray<NSDictionary *> *BodyParts(sqlite3_stmt *s, sqlite3_stmt *attachm
                 hiddenPreview=YES;
                 continue;
             }
+            // Keep original album offsets even when skipping media decoding
+            // on a document scan. Never open hidden preview payloads.
+            BOOL media=[mime hasPrefix:@"image/"] || [mime hasPrefix:@"video/"] || [mime hasPrefix:@"audio/"];
+            if ((media && [section isEqual:@"docs"]) || ([section isEqual:@"media"] && [mime isEqual:@"application/pdf"])) {
+                [items addObject:@{@"content":@{@"kind":@"skip"}}];
+                continue;
+            }
             NSDictionary *file=MWAppleAttachment(folder,filename,name,mime,uti);
             NSDictionary *content=file ? MWAppleLocation(nil,file) ?: file : nil;
             if ([content[@"kind"] isEqual:@"audio"] && sqlite3_column_int(s,13)) {
@@ -151,10 +161,25 @@ static NSArray<NSDictionary *> *BodyParts(sqlite3_stmt *s, sqlite3_stmt *attachm
                 voice[@"voice_note"]=@YES;
                 content=voice.copy;
             }
-            [items addObject:content ? @{@"content":content} : Unavailable(AttachmentLabel(mime,name))];
+            if (section && [content[@"kind"] isEqual:@"location"]) content=file;
+            if (content) [items addObject:@{@"content":content}];
+            else {
+                NSMutableDictionary *missing=Unavailable(AttachmentLabel(mime,name)).mutableCopy;
+                if (section) {
+                    NSString *suffix=(name.length ? name : filename).pathExtension.lowercaseString;
+                    BOOL likelyMedia=media || [@[@"jpg",@"jpeg",@"png",@"gif",@"heic",@"heif",@"mov",@"mp4",
+                        @"m4a",@"mp3",@"caf",@"wav",@"aac",@"webp"] containsObject:suffix];
+                    missing[@"section"]=likelyMedia ? @"media" : @"docs";
+                }
+                [items addObject:missing.copy];
+            }
         }
         if (rc!=SQLITE_DONE) { *failed=YES; return nil; }
     }
+    if (section && !items.count) return @[];
+    NSString *text=MessageBody(s);
+    NSArray<NSString *> *runs=[text componentsSeparatedByString:@"\uFFFC"];
+
     // Older stores can lack an attachment table. A Maps URL in an otherwise
     // empty rich-link message can still be opened without its preview file.
     if (!items.count) {
@@ -191,12 +216,29 @@ static NSArray<NSDictionary *> *BodyParts(sqlite3_stmt *s, sqlite3_stmt *attachm
     return parts.copy;
 }
 
+static sqlite3_stmt *AttachmentQuery(sqlite3 *db) {
+    sqlite3_stmt *attachments=NULL;
+    NSSet *a=Columns(db,@"attachment");
+    if (a && Columns(db,@"message_attachment_join")) {
+        NSString *query=[NSString stringWithFormat:
+            @"SELECT %@,%@,%@,%@,%@ FROM message_attachment_join j JOIN attachment a ON a.ROWID=j.attachment_id "
+            "WHERE j.message_id=? ORDER BY a.ROWID LIMIT 100",
+            Column(a,@"a.mime_type"),Column(a,@"a.transfer_name"),Column(a,@"a.filename"),Column(a,@"a.uti"),Column(a,@"a.hide_attachment")];
+        attachments=Prepare(db,query);
+    }
+    return attachments;
+}
+
 @implementation MWAppleReader {
     NSURL *_url;
 }
 - (instancetype)initWithURL:(NSURL *)url {
     if ((self=[super init])) _url=url.copy;
     return self;
+}
+
+- (BOOL)readsSameURL:(MWAppleReader *)other {
+    return other && [_url isEqual:other->_url];
 }
 
 - (NSArray *)snapshot:(NSArray *(^)(sqlite3 *,NSString *,NSSet *))read error:(NSError **)error {
@@ -273,24 +315,78 @@ static sqlite3_stmt *Select(sqlite3 *db,NSString *sql,NSArray<NSString *> *handl
     return s;
 }
 
-// Modern stores maintain a covering index on (chat_id,message_date).
-// Seek into it before fetching message bodies. A zero/missing join date
-// or an older store with mixed time scales uses the general query instead.
-static sqlite3_int64 PageFloor(sqlite3 *db, NSString *prefix, NSArray *handles,
-                               sqlite3_int64 before, NSUInteger limit) {
-    if (limit>10000 || ![Columns(db,@"chat_message_join") containsObject:@"message_date"]) return 0;
-    NSString *sql=[prefix stringByAppendingString:
-        @" SELECT MIN(COALESCE((SELECT message_date FROM chat_message_join WHERE chat_id=c.cid "
-         "ORDER BY message_date LIMIT 1),0)), MAX((SELECT message_date FROM chat_message_join "
-         "WHERE chat_id=c.cid AND message_date<=? ORDER BY message_date DESC LIMIT 1 OFFSET ?)) FROM chosen c"];
+static NSString *Chosen(NSString *direct, NSArray *handles) {
+    return [NSString stringWithFormat:@"WITH chosen AS MATERIALIZED (%@ AND h.id IN (%@))",
+            direct,Placeholders(handles.count)];
+}
+
+// Use exactly the same participants and privacy filters for the range, jumps
+// and the normal live reader. A deleted or shared row must not extend the dial.
+static NSString *MessageSource(NSSet *m) {
+    NSMutableString *source=[@" FROM chosen c JOIN chat_message_join j ON j.chat_id=c.cid "
+        "JOIN message m ON m.ROWID=j.message_id WHERE m.date>0 AND m.is_from_me IN (0,1) "
+        "AND NOT EXISTS (SELECT 1 FROM chat_message_join other WHERE other.message_id=m.ROWID AND other.chat_id<>c.cid)" mutableCopy];
+    if ([m containsObject:@"handle_id"]) [source appendString:@" AND (m.is_from_me OR m.handle_id=c.hid "
+        "OR COALESCE(m.handle_id,0)=0 OR m.handle_id IN (SELECT ROWID FROM handle WHERE id=c.addr))"];
+    for (NSString *key in @[@"is_deleted",@"date_deleted",@"date_retracted",@"item_type",@"is_spam"])
+        if ([m containsObject:key]) [source appendFormat:@" AND COALESCE(m.%@,0)=0",key];
+    return source;
+}
+
+static NSString *ExcludeTapbacks(NSSet *m) {
+    return [m containsObject:@"associated_message_type"] ?
+        @" AND COALESCE(m.associated_message_type,0) NOT BETWEEN 2000 AND 3999" : @"";
+}
+static NSString *const MessageTime=@"CASE WHEN m.date<9000000000 THEN m.date*1000000000 ELSE m.date END";
+
+// Modern stores maintain a covering index on (chat_id,message_date). Seek
+// from either side of the requested date, taking the closest overfetch edge
+// across all matched threads. A zero/missing join date or an older store with
+// mixed time scales uses the general query instead.
+static BOOL PageEdge(sqlite3 *db, NSString *prefix, NSArray *handles, sqlite3_int64 at,
+                     BOOL older, NSUInteger limit, sqlite3_int64 *edge) {
+    if (limit>10000 || ![Columns(db,@"chat_message_join") containsObject:@"message_date"]) return NO;
+    NSString *sql=[NSString stringWithFormat:
+        @"%@ SELECT MIN(COALESCE((SELECT message_date FROM chat_message_join WHERE chat_id=c.cid "
+         "ORDER BY message_date LIMIT 1),0)), %@((SELECT message_date FROM chat_message_join "
+         "WHERE chat_id=c.cid AND message_date%@? ORDER BY message_date %@ LIMIT 1 OFFSET ?)) FROM chosen c",
+         prefix,older ? @"MAX" : @"MIN",older ? @"<=" : @">=",older ? @"DESC" : @"ASC"];
     sqlite3_stmt *s=Select(db,sql,handles);
-    if (!s) return 0;
-    sqlite3_bind_int64(s,(int)handles.count+1,before);
+    if (!s) return NO;
+    sqlite3_bind_int64(s,(int)handles.count+1,at);
     sqlite3_bind_int64(s,(int)handles.count+2,limit*2+32);
-    sqlite3_int64 floor=0;
-    if (sqlite3_step(s)==SQLITE_ROW && sqlite3_column_int64(s,0)>=9000000000LL) floor=sqlite3_column_int64(s,1);
+    BOOL indexed=sqlite3_step(s)==SQLITE_ROW && sqlite3_column_int64(s,0)>=9000000000LL;
+    if (indexed) *edge=sqlite3_column_int64(s,1);
     sqlite3_finalize(s);
-    return floor;
+    return indexed;
+}
+
+// Do not decode any messages, media or tapbacks to obtain the endpoints.
+- (NSArray *)historyTimes:(NSArray *)handles error:(NSError **)error {
+    return [self snapshot:^NSArray *(sqlite3 *db,NSString *direct,NSSet *m) {
+        NSString *prefix=Chosen(direct,handles), *source=MessageSource(m);
+        NSMutableArray *times=[NSMutableArray array];
+        for (int last=0;last<=1;last++) {
+            sqlite3_int64 edge=0;
+            PageEdge(db,prefix,handles,last ? INT64_MAX : 0,last,1,&edge);
+            for (;;) {
+                NSString *range=edge ? [NSString stringWithFormat:@" AND j.message_date%@%lld",last ? @">=" : @"<=",edge] : @"";
+                NSString *sql=[NSString stringWithFormat:@"%@ SELECT %@(%@) %@ %@ %@",
+                    prefix,last ? @"MAX" : @"MIN",MessageTime,source,ExcludeTapbacks(m),range];
+                sqlite3_stmt *s=Select(db,sql,handles);
+                if (!s) return nil;
+                int rc=sqlite3_step(s);
+                sqlite3_int64 ns=rc==SQLITE_ROW ? sqlite3_column_int64(s,0) : 0;
+                sqlite3_finalize(s);
+                if (rc!=SQLITE_ROW) return nil;
+                if (!ns && edge) { edge=0; continue; } // Every candidate was filtered out.
+                if (!ns) return @[];
+                [times addObject:@(978307200LL+ns/1000000000LL)];
+                break;
+            }
+        }
+        return times.copy;
+    } error:error];
 }
 
 // Tapbacks live in their own rows. Replay adds/removals on the target's
@@ -331,57 +427,50 @@ static BOOL ApplyTapbacks(sqlite3 *db,NSString *prefix,NSString *source,NSSet *c
 - (NSArray<NSDictionary *> *)messagesForHandles:(NSArray<NSString *> *)handles
                                            chat:(NSString *)jid before:(NSDictionary *)before
                                           limit:(NSUInteger)limit error:(NSError **)error {
+    return [self messagesForHandles:handles chat:jid at:INT64_MAX older:YES cursor:before limit:limit error:error];
+}
+
+- (NSArray *)messagesForHandles:(NSArray *)handles chat:(NSString *)jid at:(int64_t)at older:(BOOL)older
+                         cursor:(NSDictionary *)cursor limit:(NSUInteger)limit error:(NSError **)error {
     if (!handles.count || !jid.length || !limit || [jid hasSuffix:@"@g.us"]) return @[];
-    if (before && (![before[@"chat"] isEqual:jid] || ![before[@"appleDate"] isKindOfClass:NSNumber.class] ||
-                   ![before[@"appleRow"] isKindOfClass:NSNumber.class])) {
+    if (cursor && (![cursor[@"chat"] isEqual:jid] || ![cursor[@"appleDate"] isKindOfClass:NSNumber.class] ||
+                   ![cursor[@"appleRow"] isKindOfClass:NSNumber.class])) {
         ReaderError(error,SQLITE_MISUSE); return nil;
     }
+    int64_t seconds=MAX(at,978307200LL)-978307200LL;
+    sqlite3_int64 anchor=cursor ? AppleNanos([cursor[@"appleDate"] longLongValue]) :
+        seconds>INT64_MAX/1000000000LL ? INT64_MAX : seconds*1000000000LL;
+    sqlite3_int64 rid=cursor ? [cursor[@"appleRow"] longLongValue] : INT64_MIN;
     NSURL *folder=_url.URLByDeletingLastPathComponent;
     return [self snapshot:^NSArray *(sqlite3 *db,NSString *direct,NSSet *m) {
-        NSString *prefix=[NSString stringWithFormat:@"WITH chosen AS MATERIALIZED (%@ AND h.id IN (%@))",
-                          direct,Placeholders(handles.count)];
-        NSMutableString *source=[@" FROM chosen c JOIN chat_message_join j ON j.chat_id=c.cid "
-            "JOIN message m ON m.ROWID=j.message_id WHERE m.date>0 AND m.is_from_me IN (0,1) "
-            "AND NOT EXISTS (SELECT 1 FROM chat_message_join other WHERE other.message_id=m.ROWID AND other.chat_id<>c.cid)" mutableCopy];
-        if ([m containsObject:@"handle_id"]) [source appendString:@" AND (m.is_from_me OR m.handle_id=c.hid "
-            "OR COALESCE(m.handle_id,0)=0 OR m.handle_id IN (SELECT ROWID FROM handle WHERE id=c.addr))"];
-        for (NSString *key in @[@"is_deleted",@"date_deleted",@"date_retracted",@"item_type",@"is_spam"])
-            if ([m containsObject:key]) [source appendFormat:@" AND COALESCE(m.%@,0)=0",key];
-
+        NSString *prefix=Chosen(direct,handles), *source=MessageSource(m);
         // Only sort lightweight identifiers. Read large text/attributed bodies
         // and attachment descriptors for the requested page, never the archive.
-        NSString *ordinary=[m containsObject:@"associated_message_type"] ?
-            @" AND COALESCE(m.associated_message_type,0) NOT BETWEEN 2000 AND 3999" : @"";
-        sqlite3_int64 upper=before ? AppleNanos([before[@"appleDate"] longLongValue]) : INT64_MAX;
-        sqlite3_int64 lower=PageFloor(db,prefix,handles,upper,limit);
+        NSString *order=older ? @"DESC" : @"ASC";
+        sqlite3_int64 edge=0;
+        BOOL indexed=PageEdge(db,prefix,handles,anchor,older,limit,&edge);
         for (;;) {
+            sqlite3_int64 lower=older ? edge : indexed ? anchor : 0;
+            sqlite3_int64 upper=older ? (indexed ? anchor : 0) : edge;
             NSString *range=lower ? [source stringByAppendingFormat:@" AND j.message_date>=%lld",lower] : source;
-            NSString *pageSource=lower ? [range stringByAppendingFormat:@" AND j.message_date<=%lld",upper] : range;
+            NSString *pageSource=upper ? [range stringByAppendingFormat:@" AND j.message_date<=%lld",upper] : range;
             NSString *sql=[NSString stringWithFormat:
                 @"%@, page AS MATERIALIZED (SELECT m.ROWID AS mid,c.service AS svc, "
-                "CASE WHEN m.date<9000000000 THEN m.date*1000000000 ELSE m.date END AS ns %@ %@ "
-                "AND (ns,m.ROWID)<(?,?) ORDER BY ns DESC,mid DESC LIMIT ?) "
+                "%@ AS ns %@ %@ AND (ns,m.ROWID)%@(?,?) ORDER BY ns %@,mid %@ LIMIT ?) "
                 "SELECT m.ROWID,m.date,m.is_from_me,%@,%@,%@,COALESCE(NULLIF(%@,''),p.svc),%@,%@,%@,%@,%@,%@,%@ "
                 "FROM page p JOIN message m ON m.ROWID=p.mid ORDER BY p.ns,p.mid",
-                prefix,pageSource,ordinary,Column(m,@"m.text"),Column(m,@"m.attributedBody"),Column(m,@"m.subject"),
+                prefix,MessageTime,pageSource,ExcludeTapbacks(m),older ? @"<" : @">",order,order,
+                Column(m,@"m.text"),Column(m,@"m.attributedBody"),Column(m,@"m.subject"),
                 Column(m,@"m.service"),Column(m,@"m.guid"),Column(m,@"m.date_read"),Column(m,@"m.date_delivered"),
                 Column(m,@"m.is_sent"),Column(m,@"m.date_edited"),Column(m,@"m.cache_has_attachments"),Column(m,@"m.is_audio_message")];
             sqlite3_stmt *s=Select(db,sql,handles);
             if (!s) return nil;
             int next=(int)handles.count+1;
-            sqlite3_bind_int64(s,next++,upper);
-            sqlite3_bind_int64(s,next++,before ? [before[@"appleRow"] longLongValue] : INT64_MAX);
+            sqlite3_bind_int64(s,next++,anchor);
+            sqlite3_bind_int64(s,next++,rid);
             sqlite3_bind_int64(s,next,MIN(limit,(NSUInteger)INT64_MAX));
 
-            sqlite3_stmt *attachments=NULL;
-            NSSet *a=Columns(db,@"attachment");
-            if (a && Columns(db,@"message_attachment_join")) {
-                NSString *query=[NSString stringWithFormat:
-                    @"SELECT %@,%@,%@,%@,%@ FROM message_attachment_join j JOIN attachment a ON a.ROWID=j.attachment_id "
-                    "WHERE j.message_id=? ORDER BY a.ROWID LIMIT 100",
-                    Column(a,@"a.mime_type"),Column(a,@"a.transfer_name"),Column(a,@"a.filename"),Column(a,@"a.uti"),Column(a,@"a.hide_attachment")];
-                attachments=Prepare(db,query);
-            }
+            sqlite3_stmt *attachments=AttachmentQuery(db);
             NSMutableArray *results=[NSMutableArray array];
             NSMutableDictionary *byGUID=[NSMutableDictionary dictionary];
             int rc;
@@ -389,7 +478,7 @@ static BOOL ApplyTapbacks(sqlite3 *db,NSString *prefix,NSString *source,NSSet *c
             while ((rc=sqlite3_step(s))==SQLITE_ROW) @autoreleasepool {
                 sqlite3_int64 rid=sqlite3_column_int64(s,0), raw=sqlite3_column_int64(s,1);
                 BOOL own=sqlite3_column_int(s,2)!=0;
-                NSArray *parts=BodyParts(s,attachments,folder,&failed);
+                NSArray *parts=BodyParts(s,attachments,folder,&failed,nil);
                 if (failed) break;
                 sqlite3_int64 read=sqlite3_column_int64(s,8), delivered=sqlite3_column_int64(s,9);
                 NSString *status=!own ? @"none" : read>0 ? @"read" : delivered>0 ? @"delivered" :
@@ -412,10 +501,50 @@ static BOOL ApplyTapbacks(sqlite3 *db,NSString *prefix,NSString *source,NSSet *c
             sqlite3_finalize(attachments);
             if (failed || rc!=SQLITE_DONE) return nil;
             // A burst of reactions or deletions can exhaust the overfetch window.
-            if (lower && results.count<limit) { lower=0; continue; }
+            if (edge && results.count<limit) { edge=0; continue; }
             if (!ApplyTapbacks(db,prefix,range,m,handles,byGUID,jid)) return nil;
             return [[NSArray alloc] initWithArray:results copyItems:YES];
         }
     } error:error];
+}
+#include "MWAppleShared.inc"
+@end
+
+@implementation MWAppleHistory {
+    MWAppleReader *_reader;
+    NSArray *_handles;
+    NSString *_jid, *_sharedID;
+}
+- (instancetype)initWithReader:(MWAppleReader *)reader handles:(NSArray *)handles chat:(NSString *)jid {
+    if ((self=[super init])) {
+        _reader=reader;
+        _handles=[handles copy];
+        _jid=[jid copy];
+        _sharedID=NSUUID.UUID.UUIDString;
+    }
+    return self;
+}
+- (BOOL)hasSameSelection:(MWAppleHistory *)other {
+    return other && [_jid isEqual:other->_jid] && [_handles isEqual:other->_handles] &&
+           [_reader readsSameURL:other->_reader];
+}
+- (NSDictionary *)sharedPage:(NSDictionary *)request {
+    if (![_jid isEqual:request[@"chat"]] || !_jid.length || [_jid hasSuffix:@"@g.us"]) return nil;
+    if (!_handles.count) return @{@"items":@[],@"more":@NO};
+    return [_reader sharedForHandles:_handles chat:_jid scope:_sharedID request:request];
+}
+- (NSDictionary *)bounds:(NSError **)error {
+    NSArray *times=(_handles.count && _jid.length && ![_jid hasSuffix:@"@g.us"]) ?
+        [_reader historyTimes:_handles error:error] : @[];
+    return times ? @{@"first":times.firstObject ?: @0,@"last":times.lastObject ?: @0} : nil;
+}
+- (NSDictionary *)pageAt:(int64_t)at older:(BOOL)older cursor:(NSDictionary *)cursor
+                    limit:(NSUInteger)limit error:(NSError **)error {
+    if (!limit || limit>10000) { ReaderError(error,SQLITE_MISUSE); return nil; }
+    NSArray *rows=[_reader messagesForHandles:_handles chat:_jid at:at older:older cursor:cursor limit:limit+1 error:error];
+    if (!rows) return nil;
+    BOOL more=rows.count>limit;
+    if (more) rows=[rows subarrayWithRange:NSMakeRange(older ? 1 : 0,limit)];
+    return @{@"messages":rows,@"more":@(more)};
 }
 @end

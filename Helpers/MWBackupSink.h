@@ -12,4 +12,9 @@ typedef BOOL (^MWBackupWrite)(const void *buffer, uint32_t length);
 - (id)handleMessage:(NSArray *)array;
 @property (readonly) BOOL outOfSpace;
 @property (readonly) BOOL finished;
+// The phone asked for actual bytes from a completed, filtered file.
+@property (nonatomic, readonly) BOOL filteredReadback;
+// Counts are local to one backup pass. Include discarded file data in the
+// stream totals. Retained bytes track the current files, including partials.
+@property (nonatomic, readonly) uint64_t payloadBytes, completedFiles, retainedBytes;
 @end

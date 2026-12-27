@@ -18,22 +18,18 @@ static NSArray *names(NSArray *rows) {
 - (void)action:(NSString *)action message:(MWRow *)m value:(id)value {
     NSString *chat=_store.selection, *mid=m[@"id"];
     if (_locked || !chat || !_cover.hidden) return;
-    if ([action isEqual:@"older"] || [action isEqual:@"nearTop"]) {
-        if (![action isEqual:@"nearTop"] || ![Prefs boolForKey:@"NoHistory"]) {
-            if (_messagesSession && [self pageMessagesHistory]) return;
-        }
+    if ([action isEqual:@"nearTop"]) {
+        if (![m[@"chat"] isEqual:chat]) return;
+        if (_messagesSession && [self pageMessagesHistory]) return;
         if (!_olderPending) {
             MWRow *request=_store.older;
-            // Approaching the edge can read one local page. Never turn it
-            // into an explicit history request to the phone.
-            if ([action isEqual:@"nearTop"] && (![request[@"type"] isEqual:@"LoadChat"] ||
-                ![m[@"chat"] isEqual:chat] || [Prefs boolForKey:@"NoHistory"])) return;
+            if (!request) return;
             _olderPending=YES; [self send:request];
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW,5*NSEC_PER_SEC),dispatch_get_main_queue(),^{ self->_olderPending=NO; });
         }
         return;
     }
-    if (!mid || [m[@"apple"] boolValue] || ![m[@"chat"] isEqual:chat]) return;
+    if (!mid || m[@"linkedChat"] || [m[@"apple"] boolValue] || ![m[@"chat"] isEqual:chat]) return;
     if ([self attachmentAction:action message:m]) return;
     if ([action isEqual:@"reply"] || [action isEqual:@"edit"]) {
         if (!_input.editable) return;
@@ -299,8 +295,8 @@ static NSArray *names(NSArray *rows) {
     BOOL contact=[c[@"kind"] isEqual:@"direct"] && ![jid isEqual:_store.me[@"id"]] && ![jid isEqual:_store.me[@"lid"]];
     [menu addItem:MWItem(MWName(c),nil)];
     if (contact) {
-        if (!_demo && [jid isEqual:_store.selection]) {
-            [menu addItem:MWItem(@"Messages Addresses…",^{
+        if ([jid isEqual:_store.selection] && [self canReviewHistories]) {
+            [menu addItem:MWItem(@"Link Histories…",^{
                 if (owner==self->_active && [jid isEqual:self->_store.selection]) [self messagesAddresses:nil];
             })];
         }

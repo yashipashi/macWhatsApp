@@ -2,6 +2,8 @@
 #import "MWPhoneUSB.h"
 #import "MWLocalization.h"
 #import "MWApp.h"
+#import "MWYearHistory.h"
+#import "MWAddressPicker.h"
 #import "MWPinnedGrid.h"
 #import "MWMutedGroups.h"
 #import "MWFonts.h"
@@ -40,9 +42,6 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
     umask(0077);
     if (![NSProcessInfo.processInfo.arguments containsObject:@"--ui-test"])
         MWConfigureLanguage([Prefs stringForKey:@"InterfaceLanguage"],NSLocale.preferredLanguages,NSBundle.mainBundle.resourceURL);
-    // Optional older-history catch-up complements real-time message delivery.
-    // Keep an explicit opt-out across upgrades.
-    [Prefs registerDefaults:@{@"NoHistory":@NO}];
     _demo=MW_DEMO || [NSProcessInfo.processInfo.arguments containsObject:@"--demo"];
     _accounts=[NSMutableArray array];
     _filter=@"All";
@@ -52,7 +51,6 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
     if (_zoom<.75 || _zoom>1.5) _zoom=1;
     [self applyZoom];
     [self updateAppearance];
-    [self startTray];
     if (!_demo) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0), ^{ [MWPhoneUSB cleanupAbandonedBackups]; [MWPhoneBackup cleanupAbandonedBackups]; });
         UNUserNotificationCenter.currentNotificationCenter.delegate=self;
@@ -141,7 +139,6 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
     if (devices) [a send:@{@"type":@"SetPreferredDevices",@"item":devices}];
     [a send:@{@"type":@"SetKeepChatsArchived",@"value":MWBool(![Prefs boolForKey:[uid stringByAppendingString:@".Unarchive"]])}];
     if (_locked) [a send:@{@"type":@"SetChatExportAllowed",@"value":@NO}];
-    [a send:MWPrefetch(![Prefs boolForKey:@"NoHistory"], a.store.selection)];
 }
 - (void)createAccount {
     if (_locked || _demo) return;
@@ -152,6 +149,7 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
 - (void)activate:(MWAccount *)account {
     if (!account) return;
     if (_active!=account) {
+        [self resetYearHistory];
         [self resetMessagesSession];
         [self cancelPhoneImport];
         _active.pendingContactRequest=nil;
@@ -159,6 +157,7 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
         [self saveDraft]; [self parkAttachments]; [self resetComposer]; [_active.activity hide]; [_transcript stopPlayback];
         [MWAvatar purgeCache]; _renderedChats=nil;
         [_muteExpiryTimer invalidate]; _muteExpiryTimer=nil; _mutedGroups=nil;
+        [_sharedBrowser close];
         _store.unlocked=NO; _store.search=@""; _input.string=@""; [_window.undoManager removeAllActions]; _active=account; _store=account.store;
         _shownChat=nil; _waitingForGIF=nil; _localSearch=nil; _search.stringValue=@""; _finding=NO; _olderPending=NO;
         _filter=@"All"; _notice.hidden=YES;
@@ -169,7 +168,12 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
     }
     [self render]; [self read]; [self offerPhoneImport];
 }
-- (void)send:(MWRow *)cmd { if (!_locked && _active) [_active send:cmd]; }
+- (void)send:(MWRow *)cmd {
+    if (_locked || !_active) return;
+    if (_transcript.browsingHistory && [cmd[@"chat"] isEqual:_store.selection] &&
+        ([cmd[@"type"] hasPrefix:@"Send"] || [cmd[@"type"] isEqual:@"CreatePoll"])) [self selectHistoryTime:0];
+    [_active send:cmd];
+}
 - (void)showMain:(id)sender {
     [_window makeKeyAndOrderFront:nil]; [NSApp activate]; [self read];
 }
@@ -268,6 +272,9 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
     Add(_contactPill,@[_headerName,_detail]);
     Add(_header,@[_contactPill,_avatar,_video,_more]);
     _transcript=[MWTranscript new];
+    _transcript.yearSelection=^(long long time){ [weak selectHistoryTime:time]; };
+    _transcript.pageHistory=^(BOOL older){ [weak pageYearHistory:older]; };
+    if (!_demo) _transcript.importHistory=^{ [weak importPhone:nil]; };
     _transcript.visibleMessagesChanged=^{ [weak scheduleVisibleMedia]; };
     _transcript.displayAuthor=^NSString *(MWRow *message) {
         MWApp *app=weak;
@@ -600,7 +607,13 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
 }
 - (void)render {
     [self applyLink]; [self updateBadge];
-    if (!_cover.hidden) { [self resetMessagesSession]; return; }
+    if (_window.attachedSheet) {
+        MWAddressPicker *sheet=(id)_window.attachedSheet;
+        if ([sheet isKindOfClass:MWAddressPicker.class] && sheet.canRemainOpen && !sheet.canRemainOpen())
+            [_window endSheet:sheet returnCode:NSModalResponseCancel];
+    }
+    if (_sharedBrowser && (!_cover.hidden || !_store.selection)) [self sharedResults:nil];
+    if (!_cover.hidden) { [self resetYearHistory]; [self resetMessagesSession]; return; }
     [self refreshList];
     NSString *jid=_store.selection;
     BOOL changed=![_shownChat isEqual:jid] && (_shownChat || jid);
@@ -612,7 +625,7 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
         [self resetComposer]; [self setComposerText:jid ? _store.drafts[jid] : @""]; [self restoreAttachments];
     }
     _empty.hidden=jid!=nil;
-    if (!jid) { [self resetMessagesSession]; [_transcript showMessages:@[] chat:@""]; return; }
+    if (!jid) { [self resetYearHistory]; [self resetMessagesSession]; [_transcript showMessages:@[] chat:@""]; return; }
     MWRow *c=_store.chats[jid];
     _transcript.voiceSpeed=[c[@"voice_speed"] floatValue] ?: 1;
     [_avatar update:c path:_store.avatars[jid]];
@@ -631,7 +644,8 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
     _placeholder.stringValue=canSend?@"WhatsApp":MWL(@"This chat is read-only");
     [self composeLayout];
     _transcript.nameRevision=_store.nameRevision;
-    NSArray *timeline=[self combinedMessages:_store.messages];
+    NSArray *timeline=[self timelineWithHistory:[self combinedMessages:_store.messages]];
+    if (_sharedBrowser) [self sharedResults:nil];
     NSString *scope=[NSString stringWithFormat:@"%@/%@",_active.uid,jid];
     if (_active.pendingMessage) [_transcript showMessages:timeline chat:scope];
     else [_transcript showTimeline:timeline chat:scope];
@@ -684,6 +698,8 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
             if (a==_active) [self cancelPhoneImport];
             if (a==_active) [self resetMessagesSession];
             [Prefs removeObjectForKey:[a.uid stringByAppendingString:@".MessagesHistory"]];
+            [Prefs removeObjectForKey:[a.uid stringByAppendingString:@".WhatsAppHistoryLinks"]];
+            _linkedChatCache=nil;
             [Prefs removeObjectForKey:[a.uid stringByAppendingString:@".PhoneImportOffered"]];
             [a.activity hide];
             a.activity=[MWActivity new]; [self configureActivity:a];
@@ -709,6 +725,8 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
             if (a==_active) [self cancelPhoneImport];
             if (a==_active) [self resetMessagesSession];
             [Prefs removeObjectForKey:[a.uid stringByAppendingString:@".MessagesHistory"]];
+            [Prefs removeObjectForKey:[a.uid stringByAppendingString:@".WhatsAppHistoryLinks"]];
+            _linkedChatCache=nil;
             [Prefs removeObjectForKey:[a.uid stringByAppendingString:@".PhoneImportOffered"]];
             [a.activity hide];
             [self clearCompositionForAccount:a];
@@ -781,7 +799,21 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
             continue;
         }
         if (a!=_active || _locked) continue;
+        if (_yearHistory.linkedChats.count) {
+            NSString *source=chat;
+            if (!source && [e[@"item"] isKindOfClass:NSDictionary.class])
+                source=[t isEqual:@"ChatUpdated"] ? e[@"item"][@"id"] : e[@"item"][@"chat"];
+            if (source && [_yearHistory.linkedChats containsObject:source]) {
+                if ([@[@"ChatCleared",@"MessageDeleted",@"ChatRemoved",@"MessageUpdated"] containsObject:t]) {
+                    [self resetYearHistory];
+                    redraw=YES;
+                }
+                else if ([@[@"Incoming",@"Messages",@"Media",@"ChatUpdated"] containsObject:t])
+                    [_yearHistory invalidateLatest];
+            }
+        }
         if ([chat isEqual:_shownChat] && ([t isEqual:@"ChatCleared"] || [t isEqual:@"MessageDeleted"])) {
+            [self resetYearHistory];
             BOOL (^removed)(MWRow *)=^BOOL(MWRow *message) {
                 if (!message || ![message[@"chat"] isEqual:chat]) return NO;
                 if ([t isEqual:@"MessageDeleted"]) return [e[@"id"] isEqual:message[@"id"]];
@@ -814,7 +846,9 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
         if ([t isEqual:@"Incoming"] && [chat isEqual:s.selection]) markRead=YES;
         if ([t isEqual:@"Drafts"] && s.selection && !_input.string.length) [self setComposerText:s.drafts[s.selection]];
         if ([t isEqual:@"GroupCreated"] && chat) a.pendingChat=chat;
-        if ([t isEqual:@"ChatShared"] && (!chat || [chat isEqual:s.selection])) [self sharedResults:e];
+        if (_sharedBrowser && [@[@"ChatCleared",@"MessageDeleted",@"ChatRemoved",@"ChatUpdated",@"MessageUpdated",@"Chats",@"Link"] containsObject:t])
+            [self sharedResults:e];
+        if (_sharedBrowser && [t isEqual:@"ChatShared"]) [self sharedResults:e];
         if ([t isEqual:@"InvitePreview"] && e[@"subject"] && MWConfirm(MWL(@"Join group?"),e[@"subject"],MWL(@"Join"))) {
             NSMutableDictionary *join=[e[@"target"] mutableCopy]; join[@"type"]=@"JoinInvite"; [self send:join];
         }
@@ -890,16 +924,16 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
         [self saveDraft]; [self parkAttachments]; [_transcript stopPlayback]; [self resetComposer];
         _store.selection=jid; _olderPending=NO;
     }
+    if (changed || message) [self resetYearHistory];
     _active.pendingMessage=message;
     [self render];
     if (changed || _active.pendingMessage) [self send:@{@"type":@"LoadChat",@"chat":jid}];
-    if (changed) [self send:MWPrefetch(![Prefs boolForKey:@"NoHistory"],jid)];
     if (!_finding) [_window makeFirstResponder:_input];
     [self read];
 }
 - (void)read {
     NSString *chat=_store.selection;
-    if (!chat || _locked || !_cover.hidden || !_window.keyWindow || !NSApp.active) return;
+    if (!chat || _locked || !_cover.hidden || _transcript.browsingHistory || !_window.keyWindow || !NSApp.active) return;
     [self send:@{@"type":@"MarkRead",@"chat":chat,@"receipts":MWBool(_active.receipts && _store.mayRead)}];
     if (!_demo) [UNUserNotificationCenter.currentNotificationCenter removeDeliveredNotificationsWithIdentifiers:@[[_active.uid stringByAppendingString:chat]]];
 }

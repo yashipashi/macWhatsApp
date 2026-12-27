@@ -19,7 +19,13 @@ enum { MWPhonePrivacyPending = 2 };
 @property (readonly) NSUInteger messages, attachments, unavailable, scanned, imported, copied;
 @property (readonly) unsigned long long estimatedBytes, mediaBytes;
 @property (readonly) BOOL verified;
+// Inspection visits rows from the source. Its total includes unsupported rows.
 @property (copy) void (^progress)(NSUInteger scanned, NSUInteger total);
+// Import visits the unique selected rows, including attachment-only repairs.
+// Processed counts acknowledged rows. Imported and copied count actual saves.
+// Finishing marks the successful end of the scan, before the archive refresh.
+@property (copy) void (^commitProgress)(NSUInteger processed, NSUInteger total,
+                                       NSUInteger imported, NSUInteger copied, BOOL finishing);
 - (BOOL)inspect:(MWPhoneBackup *)backup error:(NSError **)error;
 - (BOOL)commit:(NSError **)error;
 - (void)cancel;

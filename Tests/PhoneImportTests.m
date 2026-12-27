@@ -176,7 +176,20 @@ static void Merge(NSURL *parent, MWPhoneBackup *backup) {
     // A wireless copy wins between the two scans. It must retain its own file.
     Check([Bytes(@"wireless") writeToURL:Path(archive.cache,@"original.mp4") atomically:YES]);
     archive.rows[@"race"] = @{@"file":@"original.mp4", @"text":@"fresh"};
+    // 130 new messages and one repair, with two of the three files already
+    // counted as new messages. The remaining database rows are outside the plan.
+    NSMutableArray *snapshots=[NSMutableArray array];
+    job.progress=^(NSUInteger scanned,NSUInteger total){ Check(NO); };
+    job.commitProgress=^(NSUInteger done,NSUInteger total,NSUInteger added,NSUInteger files,BOOL finishing){
+        Check(total==131 && [archive.calls.lastObject isEqual:done ? @"apply" : @"preview"]);
+        [snapshots addObject:@[@(done),@(added),@(files),@(finishing)]];
+    };
+    // Simulate one slow first batch so its progress passes the throttle.
+    __block NSUInteger batches=0;
+    archive.afterApply=^{ if (++batches==1) [NSThread sleepForTimeInterval:0.16]; };
     Check([job commit:&error] && !error);
+    Check([snapshots isEqual:@[@[@0,@0,@0,@NO], @[@128,@126,@2,@NO], @[@131,@129,@2,@YES]]]);
+    archive.afterApply=nil;
     Check(job.imported==129 && job.copied==2 && job.unavailable==1);
     Check([archive.calls isEqual:@[@"begin",@"preview",@"preview",@"cache",@"apply",@"apply",@"finish"]]);
     Check(archive.rows.count==132 && [archive.rows[@"txt-225"][@"text"] isEqual:@"x"]);
@@ -233,7 +246,13 @@ static void Rejection(NSURL *parent, MWPhoneBackup *backup) {
     archive.reject = YES;
     Check([job inspect:backup error:nil]);
     error = nil;
+    __block NSUInteger updates=0;
+    job.commitProgress=^(NSUInteger done,NSUInteger total,NSUInteger added,NSUInteger files,BOOL finishing){
+        Check(total==131 && !done && !added && !files && !finishing);
+        ++updates;
+    };
     Check(![job commit:&error] && error && !job.copied && !job.imported);
+    Check(updates==1);
     Check(!Names(archive.cache).count && archive.rows.count==2 && [archive.calls.lastObject isEqual:@"apply"]);
     [job close];
 
@@ -263,6 +282,9 @@ static void Interrupted(NSURL *parent, MWPhoneBackup *backup) {
     job = [archive job];
     __weak MWPhoneImport *writing = job;
     archive.afterApply = ^{ [writing cancel]; };
+    job.commitProgress=^(NSUInteger done,NSUInteger total,NSUInteger added,NSUInteger files,BOOL finishing){
+        Check(!finishing && done<total);
+    };
     Check([job inspect:backup error:nil] && ![job commit:nil]);
     Check(job.imported>0 && job.imported<130 && job.copied==3 && Names(archive.cache).count==3);
     Check([archive.calls.lastObject isEqual:@"finish"]);
@@ -337,10 +359,15 @@ static void MissingMedia(NSURL *parent) {
     Check([Bytes(@"photo") writeToURL:File(folder,PhotoID) atomically:YES]);
     Check([Bytes(@"movie") writeToURL:File(folder,MovieID) atomically:YES]);
     backup=[MWPhoneBackup openURL:folder password:nil error:nil];
+    __block NSUInteger mediaUpdates=0;
+    job.commitProgress=^(NSUInteger done,NSUInteger total,NSUInteger added,NSUInteger files,BOOL finishing){
+        Check(total==3 && !added && done==files && done==(finishing ? 3 : 0));
+        ++mediaUpdates;
+    };
     job=[job freshPlan];
     Check([job inspect:backup error:nil] && job.messages==0 && job.attachments==3);
     Check(job.additionalBytes==job.estimatedBytes && !job.missingFileIDs.count);
-    Check([job commit:nil] && job.copied==3);
+    Check([job commit:nil] && job.copied==3 && mediaUpdates==2);
     // Setting selectiveUSB alone must never permit deleting Finder payloads.
     Check([[NSData dataWithContentsOfURL:File(folder,PhotoID)] isEqual:Bytes(@"photo")]);
     Check([[NSData dataWithContentsOfURL:File(folder,MovieID)] isEqual:Bytes(@"movie")]);
@@ -414,5 +441,6 @@ int main(void) { @autoreleasepool {
     Check([[NSData dataWithContentsOfURL:Path(dir,@"Manifest.db")] isEqual:before]);
     Check([NSFileManager.defaultManager removeItemAtURL:parent error:nil]);
     puts("PASS synthetic Finder backup through import preview, merge, media, wireless conflicts, identity, cancellation and disk limits");
+    puts("PASS import progress on acknowledged batches, wireless skips, repairs, rejection, cancellation and fresh plans");
     return 0;
 }}

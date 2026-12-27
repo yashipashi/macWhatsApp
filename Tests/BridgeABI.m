@@ -53,8 +53,7 @@ static void testControlBooleans(void *handle) {
     for (NSNumber *input in @[@NO,@YES]) {
         BOOL off=!input.boolValue;
         // Include historically misboxed C predicates alongside the new helpers.
-        NSArray *commands=@[MWPrefetch(!off,nil), MWPrefetch(!off,@"chat"),
-            @{@"type":@"SetHistoryPrefetch",@"on":@(!off)},
+        NSArray *commands=@[
             @{@"type":@"SetOnline",@"value":@(!off && YES)},
             @{@"type":@"SetKeepChatsArchived",@"value":@(!off)},
             @{@"type":@"SetChatExportAllowed",@"value":MWBool(!off)},
@@ -64,7 +63,7 @@ static void testControlBooleans(void *handle) {
             @{@"type":@"CreatePoll",@"question":@"Q",@"options":@[@"A",@"B"],@"multiple":@(!off),@"chat":@"chat"}];
         for (NSDictionary *command in commands) {
             NSDictionary *decoded=roundTrip(command);
-            for (NSString *k in @[@"on",@"value",@"starred",@"blocked",@"receipts",@"multiple"]) {
+            for (NSString *k in @[@"value",@"starred",@"blocked",@"receipts",@"multiple"]) {
                 if (!decoded[k]) continue;
                 assert(CFGetTypeID((__bridge CFTypeRef)decoded[k])==CFBooleanGetTypeID());
                 assert([decoded[k] boolValue]==input.boolValue);
@@ -81,7 +80,7 @@ static void testControlBooleans(void *handle) {
     NSDictionary *sticker=roundTrip(@{@"type":@"SetStickerPack",@"member":@1});
     assert(CFGetTypeID((__bridge CFTypeRef)permission[@"members"])==CFBooleanGetTypeID());
     assert(CFGetTypeID((__bridge CFTypeRef)sticker[@"member"])==CFBooleanGetTypeID());
-    puts("PASS JSON booleans, history, presence, privacy, chat actions and polls through Rust");
+    puts("PASS JSON booleans, presence, privacy, chat actions and polls through Rust");
 }
 int main(void) {
     @autoreleasepool {

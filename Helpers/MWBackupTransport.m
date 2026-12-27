@@ -9,9 +9,11 @@
 #include <plist/plist.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 static volatile sig_atomic_t stopping;
@@ -147,15 +149,48 @@ static void progress(NSArray *array, NSString *op, int *last) {
              [op isEqual:@"DLMessageRemoveItems"]) index = 3;
     else return;
     if (index >= array.count || ![array[index] isKindOfClass:NSNumber.class]) return;
+    if (CFGetTypeID((__bridge CFTypeRef)array[index]) == CFBooleanGetTypeID()) return;
     double value = [array[index] doubleValue];
-    if (value >= 0 && value <= 100 && (int)value > *last) {
+    // The phone can send just one placeholder zero for an entire upload.
+    if (value >= 1 && value <= 100 && (int)value > *last) {
         *last = (int)value;
         printf("] %d%%\n", *last);
         fflush(stdout);
     }
 }
 
-static BOOL exchange(mobilebackup2_client_t client, MWBackupSink *sink) {
+typedef struct {
+    uint64_t next, bytes, files, kept;
+} TransferReport;
+
+// The sink knows which bytes are file data rather than packet headers,
+// names or remote errors. No device strings cross the progress pipe.
+static void reportTransfer(MWBackupSink *sink, TransferReport *report, uint64_t now) {
+    if (now < report->next) return;
+    uint64_t bytes=sink.payloadBytes, files=sink.completedFiles, kept=sink.retainedBytes;
+    if (bytes==report->bytes && files==report->files && kept==report->kept) return;
+    *report=(TransferReport){ now+NSEC_PER_SEC, bytes, files, kept };
+    printf("B %" PRIu64 " %" PRIu64 " %" PRIu64 "\n",bytes,files,kept);
+    fflush(stdout);
+}
+
+// 205 has several meanings. Map only recognized descriptions to local
+// categories. The original text can contain private paths and identifiers.
+static MWUSBFailureHint backupHint(id text, BOOL filteredReadback) {
+    if ([text isKindOfClass:NSString.class] && [text length]<=4096) {
+        NSString *reason=[text lowercaseString];
+        if ([reason containsString:@"manifest references files not in backup"]) return MWUSBHintInventory;
+        if ([reason containsString:@"moving items from snapshot"]) return MWUSBHintSnapshot;
+        if ([reason containsString:@"digest"] || [reason containsString:@"checksum"]) return MWUSBHintIntegrity;
+        if ([reason containsString:@"backup properties"] || [reason containsString:@"backup database"] ||
+            [reason containsString:@"snapshotstate"] || [reason containsString:@"status.plist"] ||
+            [reason containsString:@"manifest.db"] || [reason containsString:@"manifest.plist"])
+            return MWUSBHintMetadata;
+    }
+    return filteredReadback ? MWUSBHintReadback : MWUSBHintNone;
+}
+
+static BOOL transfer(mobilebackup2_client_t client, MWBackupSink *sink, TransferReport *report) {
     int last = -1;
     stage(MWUSBPreparing);
     while (running()) @autoreleasepool {
@@ -180,14 +215,25 @@ static BOOL exchange(mobilebackup2_client_t client, MWBackupSink *sink) {
             if (array.count < 2 || ![array[1] isKindOfClass:NSDictionary.class]) return failure(MWUSBDecode,1);
             id code = array[1][@"ErrorCode"];
             if (![code isKindOfClass:NSNumber.class]) return failure(MWUSBDecode,2);
+            if ([code isEqualToNumber:@205]) {
+                MWUSBFailureHint hint=backupHint(array[1][@"ErrorDescription"],sink.filteredReadback);
+                if (hint!=MWUSBHintNone) {
+                    printf("MWUSB H %d %d\n",MWUSBRejected,hint);
+                    fflush(stdout);
+                }
+            }
             return [code isEqualToNumber:@0] || failure(MWUSBRejected,[code intValue]);
         }
         if ([op isEqual:@"DLMessageDisconnect"]) return failure(MWUSBDisconnected,0);
         if ([op isEqual:@"DLMessageUploadFiles"]) {
             stage(MWUSBUpload);
             BOOL ok = [sink receiveFiles:^BOOL(void *bytes, uint32_t length) {
+                // A single upload can run for hours, including very large
+                // files. Sample between bounded reads even when discarding.
+                reportTransfer(sink,report,clock_gettime_nsec_np(CLOCK_MONOTONIC));
                 return readExact(client, bytes, length);
             }];
+            reportTransfer(sink,report,clock_gettime_nsec_np(CLOCK_MONOTONIC));
             if (!ok || !running() || !respond(client, 0, NULL, @{})) return NO;
         } else if ([op isEqual:@"DLMessageDownloadFiles"]) {
             lastStage = MWUSBDownload;
@@ -212,6 +258,14 @@ static BOOL exchange(mobilebackup2_client_t client, MWBackupSink *sink) {
         }
     }
     return NO;
+}
+
+static BOOL exchange(mobilebackup2_client_t client, MWBackupSink *sink) {
+    TransferReport report={0};
+    BOOL ok=transfer(client,sink,&report);
+    report.next=0;
+    reportTransfer(sink,&report,clock_gettime_nsec_np(CLOCK_MONOTONIC));
+    return ok;
 }
 
 typedef struct {

@@ -635,10 +635,6 @@ impl Handle {
             "SetDownloadFolder" => C::SetDownloadFolder(field(v, "item")?),
             "SetKeepChatsArchived" => C::SetKeepChatsArchived(value()?),
             "SetPreferredDevices" => C::SetPreferredDevices(field(v, "item")?),
-            "SetHistoryPrefetch" => C::SetHistoryPrefetch {
-                on: field(v, "on")?,
-                focused: optional(v, "focused"),
-            },
             "LoadStorageStats" => C::LoadStorageStats { token },
             "ClearMediaCache" => C::ClearMediaCache { token },
             "SetChatExportAllowed" => C::SetChatExportAllowed(value()?),
@@ -657,14 +653,6 @@ impl Handle {
                 before: field(v, "before")?,
             },
             "LoadPins" => C::LoadPins(chat()?),
-            "FetchOlder" => C::FetchOlder {
-                chat: chat()?,
-                explicit: v["explicit"].as_bool().unwrap_or(true),
-            },
-            "ReloadHistory" => C::ReloadHistory {
-                chat: chat()?,
-                message: message()?,
-            },
             "LoadUntil" => C::LoadUntil {
                 chat: chat()?,
                 id: id()?,
@@ -894,10 +882,6 @@ impl Handle {
                 chat: chat()?,
                 message: message()?,
                 choices: field(v, "choices")?,
-            },
-            "RefreshPoll" => C::RefreshPoll {
-                chat: chat()?,
-                message: message()?,
             },
             "RecentStickers" => C::RecentStickers,
             "SendSticker" => C::SendSticker {
@@ -1195,7 +1179,7 @@ fn message_value(mut message: Message) -> Value {
     dto
 }
 
-fn messages(rows: Vec<Message>) -> Vec<Value> {
+pub(crate) fn messages(rows: Vec<Message>) -> Vec<Value> {
     rows.into_iter().map(message_value).collect()
 }
 
@@ -1736,6 +1720,24 @@ mod tests {
         (Handle::new(backend, None), commands, events)
     }
 
+    // These commands trigger on-demand history transfers, including a
+    // separate retry queue for missing poll votes. Older messages come from
+    // the local archive or the user's iPhone backup instead.
+    #[test]
+    fn history_recovery_never_enqueues_network_requests() {
+        let (mut h, mut commands, _) = recording();
+        for input in [
+            json!({"type":"SetHistoryPrefetch","on":true,"focused":"test"}),
+            json!({"type":"FetchOlder","chat":"test","explicit":true}),
+            json!({"type":"FetchOlder","chat":"test","explicit":false}),
+            json!({"type":"ReloadHistory","chat":"test","message":"anchor"}),
+            json!({"type":"RefreshPoll","chat":"test","message":"poll"}),
+        ] {
+            assert!(h.send(&input).is_err());
+        }
+        assert!(commands.try_recv().is_err());
+    }
+
     #[test]
     fn bridge_only_submits_valid_ui_commands() {
         let (mut h, mut commands, _) = recording();
@@ -2098,7 +2100,9 @@ pub unsafe extern "C" fn mw_phone_wait(ticket: *mut std::ffi::c_void) -> *mut c_
     }
     catch_unwind(|| {
         let rx = unsafe { Box::from_raw(ticket.cast::<PhoneTicket>()) };
-        let value = rx.recv().ok()?;
+        let mut value = rx.recv().ok()?;
+        // History pages use the same wire format as the live message stream.
+        omit_nulls(&mut value);
         CString::new(serde_json::to_vec(&value).ok()?)
             .ok()
             .map(CString::into_raw)

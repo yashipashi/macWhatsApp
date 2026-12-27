@@ -31,13 +31,124 @@ static void snapshot(NSView *view, NSString *name) {
     CheckUI([png writeToFile:[@"build/" stringByAppendingString:name] atomically:YES]);
 }
 
+#import <Quartz/Quartz.h>
 @interface MWSharedSheet : NSWindow
 - (instancetype)initForChat:(NSString *)chat owner:(MWAccount *)owner;
 - (void)loadSnapshot:(MWRow *)event;
 - (void)changed:(id)sender;
 - (void)openMessage:(id)sender;
+- (BOOL)canLook;
+- (void)changeMode:(id)sender;
+- (void)changeSize:(id)sender;
+- (NSInteger)selectedItem;
+- (NSMenu *)menuAtPoint:(NSPoint)point;
 @property (readonly) NSString *messageID;
+- (id<QLPreviewItem>)previewPanel:(QLPreviewPanel *)panel previewItemAtIndex:(NSInteger)index;
 @end
+
+@interface MWApp (SharedBrowserTests)
+- (MWSharedSheet *)prepareSharedWindow:(NSString *)jid;
+@end
+
+// Keep the test window offscreen. SharedPagingTests exercises the native
+// panel data source and controller callbacks with a simulated system panel.
+@interface MWOffscreenSharedSheet : MWSharedSheet
+@property NSInteger presentations;
+@end
+@implementation MWOffscreenSharedSheet
+- (void)presentPreview { _presentations++; }
+@end
+
+static BOOL sharedKey(MWSharedSheet *sheet,NSString *key) {
+    return [sheet performKeyEquivalent:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:0 timestamp:0 windowNumber:sheet.windowNumber context:nil characters:key
+        charactersIgnoringModifiers:key isARepeat:NO keyCode:0]];
+}
+
+static void verifySharedPreviews(MWAccount *account) {
+    NSFileManager *fm=NSFileManager.defaultManager;
+    NSURL *dir=[[NSURL fileURLWithPath:NSTemporaryDirectory()] URLByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    CheckUI([fm createDirectoryAtURL:dir withIntermediateDirectories:NO attributes:nil error:NULL]);
+    NSURL *photo=[dir URLByAppendingPathComponent:@"sky.png"];
+    NSURL *second=[dir URLByAppendingPathComponent:@"stars.png"];
+    NSURL *text=[dir URLByAppendingPathComponent:@"notes.txt"];
+    NSBitmapImageRep *bitmap=[[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:64 pixelsHigh:40
+        bitsPerSample:8 samplesPerPixel:3 hasAlpha:NO isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
+    memset(bitmap.bitmapData,0x6e,bitmap.bytesPerRow*40);
+    NSData *image=[bitmap representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+    CheckUI([image writeToURL:photo atomically:YES] && [image writeToURL:second atomically:YES]);
+    CheckUI([@"Fixture" writeToURL:text atomically:YES encoding:NSUTF8StringEncoding error:NULL]);
+    MWOffscreenSharedSheet *sheet=[[MWOffscreenSharedSheet alloc] initForChat:@"trail@g.us" owner:account];
+    [sheet loadSnapshot:@{
+        @"media":@[
+            @{@"id":@"a",@"content":@{@"kind":@"image",@"caption":@"Sky",@"media":@{@"path":photo.path}}},
+            @{@"id":@"b",@"content":@{@"kind":@"video",@"media":@{@"path":@"https://example.invalid/clip.mov"}}},
+            @{@"id":@"c",@"content":@{@"kind":@"image",@"media":@{@"path":second.path}}},
+            @{@"id":@"private",@"content":@{@"kind":@"image",@"view_once":@YES,@"media":@{@"path":photo.path}}}],
+        @"docs":@[@{@"id":@"d",@"content":@{@"kind":@"document",@"file_name":@"notes.txt",@"media":@{@"path":text.path}}}],
+        @"links":@[@{@"message":@"e",@"url":@"https://example.invalid/test"}]
+    }];
+    NSTableView *list=[sheet valueForKey:@"list"];
+    CheckUI(list.numberOfRows==3 && [sheet canLook]);
+    NSTableCellView *first=[list viewAtColumn:0 row:0 makeIfNecessary:YES];
+    // This fixture runs inside a main-queue block. Queue our assertions
+    // behind the thumbnail completions instead of spinning a nested runloop.
+    NSOperationQueue *decoder=[sheet valueForKeyPath:@"thumbnails.queue"];
+    [decoder waitUntilAllOperationsAreFinished];
+    dispatch_async(dispatch_get_main_queue(),^{
+        snapshot(sheet.contentView.superview,@"SharedList.png");
+        CheckUI(first.imageView.image.size.width==64 && first.imageView.image.size.height==40);
+        CheckUI(sheet.firstResponder==list && sharedKey(sheet,@" "));
+        CheckUI(sheet.presentations==1 && !list.hiddenOrHasHiddenAncestor);
+        CheckUI([[sheet previewPanel:nil previewItemAtIndex:0].previewItemURL.path isEqual:photo.path]);
+        for (NSView *child in sheet.contentView.subviews) CheckUI(![child isKindOfClass:QLPreviewView.class]);
+        CheckUI(sharedKey(sheet,@"\uf703") && list.selectedRow==2);
+        CheckUI([[sheet previewPanel:nil previewItemAtIndex:1].previewItemURL.path isEqual:second.path]);
+        CheckUI(sharedKey(sheet,@"\uf702") && list.selectedRow==0);
+        CheckUI(sharedKey(sheet,@"\033") && ![sheet valueForKey:@"previewRows"] && sheet.firstResponder==list);
+        NSSegmentedControl *mode=[sheet valueForKey:@"mode"];
+        NSSlider *size=[sheet valueForKey:@"size"];
+        size.doubleValue=66; [sheet changeSize:size];
+        CheckUI(list.rowHeight==78);
+        mode.selectedSegment=1; [sheet changeMode:mode];
+        size.doubleValue=159; [sheet changeSize:size];
+        CheckUI(list.numberOfColumns>=3 && list.numberOfRows==1 && list.rowHeight==191);
+        CheckUI(sharedKey(sheet,@"\uf703") && sheet.selectedItem==1);
+        NSMenu *menu=[sheet menuAtPoint:NSMakePoint(NSMidX([list rectOfColumn:2]),20)];
+        snapshot(sheet.contentView.superview,@"SharedGrid.png");
+        CheckUI(menu.numberOfItems==3 && sheet.selectedItem==2);
+        CheckUI([menu itemAtIndex:0].action==@selector(quickLookItem:) && [menu itemAtIndex:0].enabled);
+        CheckUI([menu itemAtIndex:1].action==@selector(saveItem:) && [menu itemAtIndex:1].enabled);
+        [sheet openMessage:[menu itemAtIndex:2]];
+        CheckUI([sheet.messageID isEqual:@"c"]);
+        CheckUI(sharedKey(sheet,@" ") && [[sheet previewPanel:nil previewItemAtIndex:1].previewItemURL.path isEqual:second.path]);
+        CheckUI(sharedKey(sheet,@" "));
+        menu=[sheet menuAtPoint:NSMakePoint(NSMidX([list rectOfColumn:1]),20)];
+        CheckUI(![menu itemAtIndex:0].enabled && ![menu itemAtIndex:1].enabled && [menu itemAtIndex:2].enabled);
+        mode.selectedSegment=0; [sheet changeMode:mode];
+        CheckUI(size.doubleValue==66 && sheet.selectedItem==1 && list.numberOfColumns==1);
+        mode.selectedSegment=1; [sheet changeMode:mode];
+        CheckUI(size.doubleValue==159 && sheet.selectedItem==1);
+        mode.selectedSegment=0; [sheet changeMode:mode];
+        CheckUI(![sheet canLook]);
+        puts("PASS thumbnail grid, per-view sizes, Space, right-click targeting and unavailable item actions");
+        NSSegmentedControl *tabs=[sheet valueForKey:@"tabs"];
+        tabs.selectedSegment=1;
+        [sheet changed:nil];
+        CheckUI([sheet canLook]);
+        CheckUI(sharedKey(sheet,@" "));
+        CheckUI(sheet.presentations==3 && [[sheet previewPanel:nil previewItemAtIndex:0].previewItemURL.path isEqual:text.path]);
+        tabs.selectedSegment=2;
+        [sheet changed:nil];
+        CheckUI(![sheet valueForKey:@"previewRows"] && ![sheet canLook]);
+        CheckUI([fm removeItemAtURL:dir error:NULL]);
+        tabs.selectedSegment=0;
+        [sheet changed:nil];
+        CheckUI(![sheet canLook]);
+        [sheet close];
+        puts("PASS shared photo thumbnail and Quick Look, keyboard navigation, local document, unavailable and view-once exclusions");
+    });
+}
 
 static void verifySharedWindow(MWAccount *account) {
     MWSharedSheet *sheet=[[MWSharedSheet alloc] initForChat:@"trail@g.us" owner:account];
@@ -47,15 +158,17 @@ static void verifySharedWindow(MWAccount *account) {
         @"docs":@[@{@"id":@"d", @"content":@{@"file_name":@"Route.pdf"}}],
         @"links":@[@{@"message":@"l", @"url":@"https://example.invalid/test", @"title":@"Trail guide"}]
     }];
-    NSSegmentedControl *tabs=nil;
+    NSSegmentedControl *tabs=[sheet valueForKey:@"tabs"];
     NSSearchField *filter=nil;
     NSTableView *list=nil;
     for (NSView *child in sheet.contentView.subviews) {
-        if ([child isKindOfClass:NSSegmentedControl.class]) tabs=(id)child;
+        CheckUI(![child isKindOfClass:NSButton.class]);
         if ([child isKindOfClass:NSSearchField.class]) filter=(id)child;
         if ([child isKindOfClass:NSScrollView.class]) list=[(NSScrollView *)child documentView];
     }
     CheckUI(tabs.enabled && filter.enabled && list.numberOfRows==1);
+    CheckUI([sheet standardWindowButton:NSWindowCloseButton] && (sheet.styleMask&NSWindowStyleMaskResizable));
+    CheckUI(!sheet.isSheet && !sheet.sheetParent);
     [sheet.contentView layoutSubtreeIfNeeded];
     for (NSInteger i=0;i<3;i++) {
         tabs.selectedSegment=i;
@@ -71,6 +184,7 @@ static void verifySharedWindow(MWAccount *account) {
         CheckUI(([sheet.messageID isEqual:@[@"p",@"d",@"l"][i]]));
     }
     [sheet close];
+    verifySharedPreviews(account);
     puts("PASS shared media, documents and links, search, chat isolation and message targets");
 }
 // Wrappers are compiled only for the offline demo. No user sound directory,
@@ -167,9 +281,57 @@ static void verifySounds(MWApp *app,MWAccount *account) {
     _locked=YES;
     [self receive:@[@{@"type":@"Typing",@"chat":@"open",@"activity":@"RecordingAudio"}] account:_active];
     CheckUI(_renders==1 && _badges==1 && [_store.activity[@"open"] isEqual:@"RecordingAudio"]);
+
+    // Exercise the live Dock path with only the synthetic accounts above.
+    NSDockTile *dock=NSApp.dockTile;
+    NSString *previous=dock.badgeLabel;
+    _demo=NO;
+    _locked=NO;
+    _store.chats[@"muted"]=@{@"unread":@10,@"muted_until":@0};
+    _store.chats[@"archived"]=@{@"unread":@20,@"archived":@YES};
+    _store.chats[@"private"]=@{@"unread":@30,@"locked":@YES};
+    [super updateBadge];
+    CheckUI([dock.badgeLabel isEqual:@"4"]);
+    other.store.chats[@"open"]=@{@"unread":@999};
+    [super updateBadge];
+    CheckUI([dock.badgeLabel isEqual:@"999+"]);
+    _locked=YES;
+    [super updateBadge];
+    CheckUI(!dock.badgeLabel.length);
+    _demo=YES;
+    dock.badgeLabel=previous;
+    puts("PASS Dock unread count, exclusions, overflow and lock clearing");
 }
 @end
 @implementation MWApp (WindowTests)
+- (void)exerciseHistoryPaging {
+    MWPickerAccount *fixture=[MWPickerAccount new];
+    fixture.demo=YES;
+    _active=fixture; _store=fixture.store;
+    _cover=[MWPane new]; _cover.hidden=YES;
+    _store.chats[@"page"]=@{@"id":@"page"};
+    _store.selection=@"page";
+    MWRow *row=@{@"chat":@"page",@"id":@"first",@"timestamp":@42,@"from_me":@YES,
+                 @"content":@{@"kind":@"text",@"text":@"Sample"}};
+    [_store apply:@{@"type":@"Messages",@"chat":@"page",@"messages":@[row],@"complete":@NO}];
+    [self action:@"nearTop" message:row value:nil];
+    CheckUI([fixture.lastCommand[@"type"] isEqual:@"LoadChat"] && fixture.lastCommand[@"before"]);
+    fixture.lastCommand=nil; _olderPending=NO;
+    [_store apply:@{@"type":@"Messages",@"chat":@"page",@"messages":@[],@"older":@YES,@"complete":@YES}];
+    CheckUI(!_store.older);
+    MWTranscript *view=[[MWTranscript alloc] initWithFrame:NSMakeRect(0,0,600,320)];
+    view.action=^(NSString *action, MWRow *message, id value) { [self action:action message:message value:value]; };
+    __block NSUInteger imports=0;
+    view.importHistory=^{ imports++; };
+    [view showMessages:@[row] chat:@"fixture/page"];
+    [view historyKey:115]; // Home at the archive boundary.
+    CheckUI(!fixture.lastCommand && !_olderPending);
+    [view showMessages:@[] chat:@"fixture/page"];
+    NSButton *button=[view valueForKey:@"older"];
+    CheckUI(!button.hidden && [button sendAction:button.action to:button.target]);
+    CheckUI(imports==1 && !fixture.lastCommand && !_olderPending);
+    puts("PASS local paging, quiet Home at archive boundary and explicit iPhone import action");
+}
 - (void)exerciseMutedGroups {
     // Keep these mute settings and unread counts entirely in a second offline
     // account so the original demo's chats, selection and draft survive.
@@ -266,6 +428,7 @@ static void verifySounds(MWApp *app,MWAccount *account) {
 }
 - (void)exerciseBackgroundEvents {
     [[MWEventProbe new] verify];
+    [[MWApp new] exerciseHistoryPaging];
     NSString *jid=@"maya@example.invalid";
     NSInteger index=[[_rows valueForKeyPath:@"chat.id"] indexOfObject:jid];
     CheckUI(index!=NSNotFound);
@@ -421,6 +584,7 @@ static void verifySounds(MWApp *app,MWAccount *account) {
         [self exerciseContactNames];
         CheckUI(self->_cover.hidden && self->_empty.hidden);
         verifySounds(self,self->_active);
+        [Prefs setBool:NO forKey:@"SharedGridView"];
         verifySharedWindow(self->_active);
         [self->_root layoutSubtreeIfNeeded];
         [self exerciseBackgroundEvents];
@@ -440,16 +604,32 @@ static void verifySounds(MWApp *app,MWAccount *account) {
             CheckUI([reply[@"quoted"][@"id"] isEqual:message[@"id"]]);
             [self action:@"react" message:reply value:@"👏"];
             [self action:@"star" message:reply value:@YES];
-            [self action:@"older" message:reply value:nil];
+            [self action:@"nearTop" message:reply value:nil];
             dispatch_async(dispatch_get_main_queue(),^{
                 MWRow *updated=self->_store.messages.lastObject;
                 CheckUI([updated[@"starred"] boolValue] && [updated[@"reactions"] count]);
                 CheckUI(self->_store.messages.count>20);
                 [self filter:@"Groups"]; CheckUI(self->_rows.count>=2);
                 [self setComposerText:@"Draft for this chat"]; [self saveDraft];
+                NSString *current=self->_store.selection;
+                MWSharedSheet *browser=[self prepareSharedWindow:current];
+                CheckUI(!self->_window.attachedSheet && !browser.sheetParent && self->_sharedBrowser==browser);
                 [self showChat:@"maya@example.invalid" message:nil];
                 CheckUI(!self->_input.string.length);
-                [self showChat:@"trail@g.us" message:nil]; CheckUI([self->_input.string isEqual:@"Draft for this chat"]);
+                CheckUI(![self->_store.selection isEqual:current] && self->_sharedBrowser==browser);
+                [self setComposerText:@"Draft in another chat"];
+                CheckUI([self->_input.string isEqual:@"Draft in another chat"]);
+                [self setComposerText:@""];
+                [browser setValue:current forKey:@"source"];
+                [browser setValue:updated[@"id"] forKey:@"messageID"];
+                void (^jump)(MWSharedSheet *)=[browser valueForKey:@"onJump"];
+                jump(browser);
+                CheckUI([self->_store.selection isEqual:current] && self->_sharedBrowser==browser);
+                self->_active.pendingMessage=nil;
+                [browser performClose:nil];
+                CheckUI(!self->_sharedBrowser);
+                puts("PASS nonmodal shared browser, typing in a different chat, returning to the source and native close");
+                CheckUI([self->_input.string isEqual:@"Draft for this chat"]);
                 [self filter:@"All"];
                 self->_search.stringValue=@"coffee";
                 [self controlTextDidChange:[NSNotification notificationWithName:NSControlTextDidChangeNotification object:self->_search]];

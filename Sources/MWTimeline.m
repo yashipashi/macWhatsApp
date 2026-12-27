@@ -22,17 +22,32 @@
     // Messages conversation has hundreds of rows in one WhatsApp day.
     long long since=complete ? 0 : [whatsapp.firstObject[@"timestamp"] longLongValue];
     if (_more) since=MAX(since,[_apple.firstObject[@"timestamp"] longLongValue]);
+    return _result=MWExpandTimeline(MWMergeTimeline(whatsapp,_apple,since));
+}
+@end
+
+NSArray *MWMergeTimeline(NSArray *whatsapp, NSArray *apple, long long since) {
     NSUInteger w=0,a=0;
-    NSMutableArray *output=[NSMutableArray arrayWithCapacity:whatsapp.count+_apple.count];
-    NSString *prior=nil;
-    while (w<whatsapp.count || a<_apple.count) {
+    NSMutableArray *output=[NSMutableArray arrayWithCapacity:whatsapp.count+apple.count];
+    while (w<whatsapp.count || a<apple.count) {
         // Equal seconds use WhatsApp's original archive order, then Apple's
         // subsecond date and rowid order. No row deduplication by timestamp.
-        BOOL takeWA=a==_apple.count || (w<whatsapp.count &&
-            [whatsapp[w][@"timestamp"] compare:_apple[a][@"timestamp"]]!=NSOrderedDescending);
-        NSDictionary *row=takeWA ? whatsapp[w++] : _apple[a++];
+        BOOL takeWA=a==apple.count || (w<whatsapp.count &&
+            [whatsapp[w][@"timestamp"] compare:apple[a][@"timestamp"]]!=NSOrderedDescending);
+        NSDictionary *row=takeWA ? whatsapp[w++] : apple[a++];
         if ([row[@"timestamp"] longLongValue]<since) continue;
-        NSString *medium=takeWA ? @"WhatsApp" : row[@"medium"] ?: @"Messages";
+        [output addObject:row];
+    }
+    return output.copy;
+}
+
+NSArray *MWExpandTimeline(NSArray *ordered) {
+    NSMutableArray *output=[NSMutableArray arrayWithCapacity:ordered.count];
+    NSString *prior=nil;
+    for (NSDictionary *source in ordered) {
+        NSDictionary *row=source;
+        BOOL takeWA=![row[@"apple"] boolValue];
+        NSString *medium=row[@"medium"] ?: (takeWA ? @"WhatsApp" : @"Messages");
         if (![medium isEqual:prior]) {
             NSMutableDictionary *boundary=row.mutableCopy;
             boundary[@"mediumStart"]=medium;
@@ -59,6 +74,5 @@
             [output addObject:bubble.copy];
         }
     }
-    return _result=output.copy;
+    return output.copy;
 }
-@end

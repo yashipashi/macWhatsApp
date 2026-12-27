@@ -105,6 +105,35 @@ static void Fixture(NSURL *path) {
     Check([Body(rows[5]) isEqual:@"[Message unavailable]"]);
     Check([rows[0][@"reactions"] count]==0 && [rows[1][@"reactions"][0][@"emoji"] isEqual:@"🐶"]);
     Check([rows[2][@"reactions"][0][@"emoji"] isEqual:@"❤️"]);
+    // Time jumps use both approved addresses, skip ineligible rows at the
+    // edges, and keep the second itself on the forward side of the split.
+    MWAppleHistory *history=[[MWAppleHistory alloc] initWithReader:reader handles:handles chat:jid];
+    Check([[history bounds:&error] isEqual:(@{@"first":@1528307200,@"last":@1528307401})]);
+    MWAppleHistory *empty=[[MWAppleHistory alloc] initWithReader:reader handles:@[@"group-only"] chat:jid];
+    MWAppleReader *again=[[MWAppleReader alloc] initWithURL:path];
+    Check([history hasSameSelection:[[MWAppleHistory alloc] initWithReader:again handles:handles chat:jid]]);
+    Check(![history hasSameSelection:empty]);
+    Check(![history hasSameSelection:[[MWAppleHistory alloc] initWithReader:again handles:handles chat:@"elsewhere"]]);
+    MWAppleReader *elsewhere=[[MWAppleReader alloc] initWithURL:[path URLByAppendingPathExtension:@"other"]];
+    Check(![history hasSameSelection:[[MWAppleHistory alloc] initWithReader:elsewhere handles:handles chat:jid]]);
+    Check([[empty bounds:&error] isEqual:(@{@"first":@0,@"last":@0})]);
+    Check(![[empty pageAt:0 older:NO cursor:nil limit:1 error:&error][@"messages"] count]);
+    NSDictionary *early=[history pageAt:1528307300 older:YES cursor:nil limit:1 error:&error];
+    Check([early[@"messages"] isEqual:@[rows[0]]] && ![early[@"more"] boolValue]);
+    NSDictionary *anchor=nil;
+    for (NSUInteger i=1;i<rows.count;i++) {
+        NSDictionary *later=[history pageAt:1528307300 older:NO cursor:anchor limit:1 error:&error];
+        Check([later[@"messages"] isEqual:@[rows[i]]] && [later[@"more"] boolValue]==(i+1<rows.count));
+        anchor=[later[@"messages"] lastObject];
+    }
+    Check(![[history pageAt:1528307300 older:NO cursor:anchor limit:1 error:&error][@"messages"] count]);
+    for (NSInteger i=rows.count-2;i>=0;i--) {
+        NSDictionary *prior=[history pageAt:1528307300 older:YES cursor:anchor limit:1 error:&error];
+        Check([prior[@"messages"] isEqual:@[rows[i]]] && [prior[@"more"] boolValue]==(i>0));
+        anchor=[prior[@"messages"] firstObject];
+    }
+    Check(!error && ![history pageAt:0 older:NO cursor:@{@"chat":@"other"} limit:1 error:&error] && error);
+    error=nil;
     NSDictionary *oldest=nil;
     for (NSDictionary *expected in rows.reverseObjectEnumerator) {
         NSArray *page=[reader messagesForHandles:handles chat:jid before:oldest limit:1 error:&error];
@@ -121,6 +150,7 @@ static void Fixture(NSURL *path) {
            "INSERT INTO chat_message_join VALUES(1,17)");
     NSArray *fresh=[reader messagesForHandles:handles chat:jid before:nil limit:1 error:&error];
     Check([Body(fresh.firstObject) isEqual:@"Legacy seconds"] && !error);
+    Check([[history bounds:&error][@"last"] isEqual:@1628307200]);
     // Simulate a Messages album, a missing download and a pin. A one-row
     // page must never split an album or advance by its display bubble count.
     NSURL *base=[path.URLByDeletingLastPathComponent URLByAppendingPathComponent:@"Attachments/ab/12"];
@@ -145,6 +175,7 @@ static void Fixture(NSURL *path) {
     Check(last.count==1 && [last[0][@"content"][@"kind"] isEqual:@"location"] && [last[0][@"content"][@"caption"] isEqual:@"Meet here"]);
     NSArray *album=[reader messagesForHandles:handles chat:jid before:last.firstObject limit:1 error:&error];
     Check(album.count==1 && [album.firstObject[@"appleParts"] count]==3);
+    Check([[history pageAt:1628307201 older:NO cursor:nil limit:1 error:&error][@"messages"] isEqual:album]);
     MWTimeline *timeline=[MWTimeline new];
     [timeline setPage:last older:NO more:YES];
     [timeline setPage:album older:YES more:YES];
@@ -161,6 +192,48 @@ static void Fixture(NSURL *path) {
     Check(!updated[0][@"appleUnavailable"] && [updated[0][@"content"][@"kind"] isEqual:@"image"]);
     Check([updated[0][@"content"][@"caption"] isEqual:@"First"] && [updated[0][@"id"] isEqual:album[0][@"id"]]);
     puts("PASS Messages album, local photo and caption, location card, Maps URL, late download and whole-record cursor");
+    // Preserve individual album positions and include a second linked chat.
+    NSMutableDictionary *query=[@{@"chat":jid,@"section":@"media",@"limit":@1} mutableCopy];
+    NSDictionary *batch=[history sharedPage:query];
+    Check([batch[@"more"] boolValue] && [batch[@"items"][0][@"id"] isEqual:@"apple:18:part:1"]);
+    Check([batch[@"items"][0][@"medium"] isEqual:@"iMessage"]);
+    Check([batch[@"items"][0][@"content"][@"media"][@"path"] hasSuffix:@"photo.jpg"]);
+    query[@"cursor"]=batch[@"cursor"];
+    MWAppleHistory *one=[[MWAppleHistory alloc] initWithReader:reader handles:@[handles.firstObject] chat:jid];
+    Check(![one sharedPage:query]);
+    query[@"older"]=@NO;
+    Check(![history sharedPage:query]);
+    query[@"older"]=@YES;
+    batch=[history sharedPage:query];
+    Check([batch[@"items"][0][@"id"] isEqual:@"apple:18"]);
+    query[@"cursor"]=batch[@"cursor"];
+    batch=[history sharedPage:query];
+    Check([batch[@"items"][0][@"id"] isEqual:@"apple:3"] && ![batch[@"more"] boolValue]);
+    Check([batch[@"items"][0][@"content"][@"text"] containsString:@"Unavailable"]);
+    [query removeObjectForKey:@"cursor"];
+    query[@"older"]=@NO; query[@"limit"]=@8; query[@"at"]=@1628307201;
+    batch=[history sharedPage:query];
+    Check(([[batch[@"items"] valueForKey:@"id"] isEqual:@[@"apple:18",@"apple:18:part:1"]]));
+    query[@"older"]=@YES;
+    Check(([[[history sharedPage:query][@"items"] valueForKey:@"id"] isEqual:@[@"apple:3"]]));
+    query[@"section"]=@"docs";
+    Check(([[[history sharedPage:query][@"items"] valueForKey:@"id"] isEqual:@[@"apple:4"]]));
+    Check(![[one sharedPage:query][@"items"] count]);
+    Run(db,"UPDATE message SET text='https://hidden.example.org' WHERE ROWID IN (7,8,9,10,11,12,13,14,15,16)");
+    SetBlob(db,5,TypedBody(@"https://example.org/one and https://example.org/two"));
+    query[@"section"]=@"links"; query[@"limit"]=@1;
+    batch=[history sharedPage:query];
+    Check([batch[@"items"][0][@"message"] isEqual:@"apple:5"] && [batch[@"items"][0][@"url"] hasSuffix:@"/two"]);
+    query[@"cursor"]=batch[@"cursor"];
+    batch=[history sharedPage:query];
+    Check([batch[@"items"][0][@"url"] hasSuffix:@"/one"] && ![batch[@"more"] boolValue]);
+    [query removeObjectForKey:@"cursor"];
+    query[@"older"]=@NO; query[@"at"]=@0; query[@"limit"]=@12;
+    batch=[history sharedPage:query];
+    Check([batch[@"items"] count]==3 && [batch[@"items"][0][@"url"] hasSuffix:@"/one"]);
+    Check([batch[@"items"][2][@"url"] hasPrefix:@"https://maps.apple.com"]);
+    Check([[one sharedPage:query][@"items"] count]==1);
+    puts("PASS shared Messages albums and files across handles, web links, tapback and group filtering, scoped date seeks and link cursors");
     Run(db,"DROP TABLE attachment; DROP TABLE message_attachment_join; DROP TABLE message;"
         "CREATE TABLE message(date INTEGER, is_from_me INTEGER, text TEXT);"
         "INSERT INTO message VALUES (400000000,0,'Minimal schema');");
@@ -178,11 +251,35 @@ static void Fixture(NSURL *path) {
     Check(newest.count==4 && [Body(newest.firstObject) isEqual:@"Msg 98"]);
     NSArray *earlier=[reader messagesForHandles:handles chat:jid before:newest.firstObject limit:4 error:&error];
     Check(earlier.count==4 && [Body(earlier.lastObject) isEqual:@"Msg 97"]);
+    NSDictionary *head=[history pageAt:1628307200 older:NO cursor:nil limit:4 error:&error];
+    Check([Body([head[@"messages"] firstObject]) isEqual:@"Msg 1"] && [head[@"more"] boolValue]);
+    NSDictionary *next=[history pageAt:1628307200 older:NO cursor:[head[@"messages"] lastObject] limit:4 error:&error];
+    Check([Body([next[@"messages"] firstObject]) isEqual:@"Msg 5"] && [next[@"more"] boolValue]);
     Run(db,"UPDATE message SET is_deleted=1 WHERE ROWID>10");
     newest=[reader messagesForHandles:handles chat:jid before:nil limit:4 error:&error];
     Check(newest.count==4 && [Body(newest.lastObject) isEqual:@"Msg 10"]);
+    Check([[history bounds:&error] isEqual:(@{@"first":@1628307200,@"last":@1628307200})]);
+    Run(db,"UPDATE message SET is_deleted=(ROWID<=98), date=date+ROWID*1000000000;"
+           "UPDATE chat_message_join SET message_date=(SELECT date FROM message WHERE message.ROWID=message_id);");
+    head=[history pageAt:1628307200 older:NO cursor:nil limit:4 error:&error];
+    Check([Body([head[@"messages"] firstObject]) isEqual:@"Msg 99"] && ![head[@"more"] boolValue]);
+    Check([[history bounds:&error] isEqual:(@{@"first":@1628307299,@"last":@1628307301})] && !error);
+    puts("PASS direct Messages bounds, two-way indexed jumps, fractional ties, filtered edges, album and WAL updates");
+    Run(db,"WITH RECURSIVE series(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM series WHERE n<4000) "
+        "INSERT INTO message(date,is_from_me,text) SELECT 660000000000000000+n,1,'Message' FROM series;"
+        "UPDATE message SET text='https://example.org/end' WHERE ROWID=4101;"
+        "INSERT INTO chat_message_join SELECT 1,ROWID,date FROM message WHERE ROWID>101;");
+    NSUInteger attempts=0;
+    do {
+        batch=[history sharedPage:query];
+        Check(batch && ++attempts<8);
+        query[@"cursor"]=batch[@"cursor"];
+    } while ([batch[@"more"] boolValue]);
+    Check(attempts>1 && [batch[@"items"][0][@"url"] hasSuffix:@"/end"]);
+    puts("PASS sparse indexed Apple attachment pages across 4,000 subsecond ties");
     Run(db,"DROP TABLE chat_handle_join");
     Check(![reader directHandles:&error] && error);
+    Check(![history bounds:&error] && ![history pageAt:0 older:NO cursor:nil limit:1 error:&error]);
     Check(sqlite3_close(db)==SQLITE_OK);
 }
 

@@ -310,7 +310,7 @@ static MWRow *reaction(NSString *sender, NSString *emoji) {
     BOOL value=[cmd[@"value"] boolValue];
     NSInteger now=(NSInteger)NSDate.date.timeIntervalSince1970;
     if ([op isEqual:@"LoadChat"] || [op isEqual:@"LoadUntil"]) return [self load:cmd];
-    if ([op isEqual:@"FetchOlder"]) return @[@{@"type":@"OlderFetched",@"chat":jid,@"more":@NO,@"silent":@NO}];
+
     if ([op isEqual:@"LoadPins"]) return @[[self pins:jid]];
     if ([op isEqual:@"ListChatShared"]) return [self shared:jid];
     if ([op isEqual:@"RecentStickers"]) return @[@{@"type":@"Stickers",@"packs":@[],@"favorites":@[],@"recent":@[],@"received":@[]}];
@@ -463,7 +463,7 @@ static MWRow *reaction(NSString *sender, NSString *emoji) {
         }
         if (handled) return @[];
     }
-    if ([@[@"Composing",@"FetchAvatar",@"SetOnline",@"SetHistoryPrefetch",
+    if ([@[@"Composing",@"FetchAvatar",@"SetOnline",
            @"Resumed",@"FetchLinkPreview",@"RefreshCallDevices",@"MarkPlayed",@"SetChatExportAllowed"] containsObject:op]) return @[];
     if ([op isEqual:@"StartCall"] || [op isEqual:@"JoinCallLink"]) {
         MWRow *failed=@{@"chat":jid ?: @"",@"phase":@"Failed",@"generation":@(++_sequence),

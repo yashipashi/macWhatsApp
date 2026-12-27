@@ -346,6 +346,9 @@ static NSMenuItem *appearanceItem(NSMenu *menu,SEL action,NSString *choice) {
         CHECK([_store.selection isEqual:chat]);
         CHECK([_files isEqual:pending]);
         CHECK([NSApp.mainMenu.itemArray[1].title isEqual:MWL(@"File")]);
+        CHECK(appearanceItem(NSApp.mainMenu,@selector(showMain:),nil).target==self);
+        CHECK(appearanceItem(NSApp.mainMenu,@selector(lock:),nil).target==self);
+        CHECK(appearanceItem(NSApp.mainMenu,@selector(terminate:),nil));
         CHECK([_heading.stringValue isEqual:MWL(@"Chats")]);
         CHECK([_search.placeholderString isEqual:MWL(@"Search")]);
         CHECK([_search.accessibilityLabel isEqual:MWL(@"Search chats and messages")]);

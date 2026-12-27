@@ -38,7 +38,7 @@ static void mocks(void) {
         "mkdir \"$2/$1\"\necho fixture > \"$2/$1/Manifest.db\"\n"
         "if test \"$#\" = 4; then test \"$(stat -f %Lp \"$4\")\" = 600; "
         "test \"$(plutil -extract 0 raw \"$4\")\" = 1234567890123456789012345678901234567890; fi\n"
-        "echo 'Private data' >&2\necho '[=== ]  49% Private path'\n");
+        "echo 'Private data' >&2\necho '] 0%'\necho '] 49% Private path'\necho '] 49%'\necho '] 48%'\n");
 }
 
 static int sessionCount(void) {
@@ -66,7 +66,10 @@ static void success(void) {
     __block BOOL percent = NO;
     NSURL *root = [usb createBackupWithProgress:^(NSString *status) {
         Check(![status containsString:@"Private"] && ![status containsString:device]);
-        if ([status containsString:@"49%"]) percent = YES;
+        if ([status containsString:@"%"]) {
+            Check(!percent && [status containsString:@"49%"]);
+            percent=YES;
+        }
     } error:&error];
     Check(root && percent && [root.lastPathComponent isEqual:device]);
     struct stat st;
@@ -80,6 +83,52 @@ static void success(void) {
     [usb close];
     [usb close];
     Check(![NSFileManager.defaultManager fileExistsAtPath:root.path] && sessionCount() == 0);
+}
+
+static void telemetry(void) {
+    mocks();
+    NSError *error=nil;
+    FixtureUSB *usb=[FixtureUSB new];
+    Check([usb inspectPhone:&error]);
+    script(@"MWSelectiveBackup", @"mkdir \"$2/$1\"\necho data > \"$2/$1/Manifest.db\"\n"
+        "if test \"$#\" = 4; then echo '] 2%'; echo 'B 64 1 64'; exit 0; fi\n"
+        "echo '] 0%'\necho '] 101%'\necho '] 6% Private'\necho 'Private ] 9%'\n"
+        "echo 'B -1 2 3'\necho 'B 1 2 3 Private'\necho 'B 1 2 +3'\necho 'B 1 2 3x'\n"
+        "echo 'B 18446744073709551616 2 3'\necho 'B 1 2 18446744073709551616'\n"
+        "printf '%120s' x\nsleep 0.1\necho 'B 50 3 4'\n"
+        "printf 'B 42949'\nsleep 0.1\necho '67296 1 4'\n"
+        "echo 'MWUSB S 24 0'\necho 'B 4294967296 1 4'\necho 'B 4294967295 2 4'\n"
+        "printf '] '\nsleep 0.1\necho '4%'\necho '] 1%'\necho '] 4%'\n"
+        "echo 'B 4294967297 0 4'\necho 'B 4294967296 1 2'\n"
+        "echo 'B 8589934592 4294967297 32'\necho '] 100%'\n");
+    NSMutableArray *samples=[NSMutableArray array];
+    usb.transferProgress=^(uint64_t bytes,uint64_t files,uint64_t kept,NSInteger percent){
+        [samples addObject:@[@(bytes),@(files),@(kept),@(percent)]];
+    };
+    Check([usb createBackupWithProgress:^(NSString *status) {
+        Check(![status containsString:@"%"] && ![status containsString:@"Private"]);
+        Check(![status containsString:@"Reading iPhone files"]);
+    } error:&error]);
+    Check([samples isEqual:@[@[@4294967296,@1,@4,@0],@[@4294967296,@1,@4,@4],
+                             @[@4294967296,@1,@2,@4],@[@8589934592,@4294967297,@32,@4],
+                             @[@8589934592,@4294967297,@32,@100]]]);
+    [samples removeAllObjects];
+    Check([usb collectMedia:@[@"1234567890123456789012345678901234567890"] progress:nil error:&error]);
+    Check([samples isEqual:@[@[@0,@0,@0,@2],@[@64,@1,@64,@2]]]);
+    [usb close];
+    Check(!sessionCount());
+    // Cancellation from a callback suppresses the rest of the same pipe read.
+    Check([usb inspectPhone:&error]);
+    script(@"MWSelectiveBackup", @"printf 'B 20 1 20\\nB 40 2 40\\n'\n");
+    __block NSUInteger count=0;
+    __weak FixtureUSB *weak=usb;
+    usb.transferProgress=^(uint64_t bytes,uint64_t files,uint64_t kept,NSInteger percent){
+        ++count;
+        [weak cancel];
+    };
+    Check(![usb createBackupWithProgress:nil error:&error]);
+    Check(count==1 && error.code==NSUserCancelledError && !sessionCount());
+    puts("PASS numeric USB telemetry, split reads, malformed records, two passes and cancellation");
 }
 
 static void rejected(void) {
@@ -152,12 +201,52 @@ static void diagnostics(void) {
     Check([error.localizedDescription containsString:@"sync lock"] && !sessionCount());
 }
 
+static NSString *backupFailure(NSString *records,int exitCode) {
+    FixtureUSB *usb=[FixtureUSB new];
+    NSError *error=nil;
+    Check([usb inspectPhone:&error]);
+    NSString *body=[NSString stringWithFormat:
+        @"mkdir \"$2/$1\"\necho data > \"$2/$1/partial\"\necho '] 100%%'\n"
+         "echo \"Private file $1\"\necho 'Private description' >&2\n%@\nexit %d\n",records,exitCode];
+    script(@"MWSelectiveBackup",body);
+    Check(![usb createBackupWithProgress:nil error:&error]);
+    NSString *message=error.localizedDescription;
+    Check(message.length && !sessionCount());
+    Check(![message containsString:@"Private"] && ![message containsString:device]);
+    Check(![message localizedCaseInsensitiveContainsString:@"unlock"] && ![message containsString:@"passcode"]);
+    return message;
+}
+
+static void backupHints(void) {
+    mocks();
+    NSString *fallback=backupFailure(@"echo 'MWUSB E 22 205'",22);
+    Check([fallback containsString:@"USB 22 / 205"] && [fallback containsString:@"Finder backup"]);
+    NSArray *reasons=@[@"files missing",@"index or status",@"didn’t keep",@"snapshot",@"verify the backup"];
+    for (NSUInteger i=0; i<reasons.count; i++) {
+        NSString *records=[NSString stringWithFormat:
+            @"printf 'MWUSB H 2'\necho '2 %lu'\necho 'B 1024 2 12'\necho 'MWUSB E 22 205'",(unsigned long)i+1];
+        NSString *message=backupFailure(records,22);
+        Check([message containsString:reasons[i]] && [message containsString:@"USB 22 / 205"]);
+        Check([message containsString:@"Finder backup"]);
+    }
+    for (NSString *invalid in @[@"MWUSB H 22 9",@"MWUSB H 22 01",@"MWUSB H 22 -1",@"MWUSB H 14 1",
+                                @"MWUSB H 22 1 Private",@"Private MWUSB H 22 1"]) {
+        NSString *records=[NSString stringWithFormat:@"echo '%@'\necho 'MWUSB E 22 205'",invalid];
+        Check([backupFailure(records,22) isEqual:fallback]);
+    }
+    NSString *other=backupFailure(@"echo 'MWUSB H 22 1'\necho 'MWUSB E 22 207'",22);
+    Check([other containsString:@"USB 22 / 207"] && ![other containsString:@"files missing"]);
+    Check([backupFailure(@"echo 'MWUSB H 22 1'\necho 'MWUSB E 22 205'",3) containsString:@"storage limit"]);
+    Check([backupFailure(@"echo 'MWUSB E 22 205'\necho 'MWUSB H 22 1'",22) isEqual:fallback]);
+    puts("PASS USB 205 backup explanations, hint validation, private device text filtering and cleanup");
+}
+
 static void cancel(void) {
     mocks();
     NSError *error = nil;
     FixtureUSB *usb = [FixtureUSB new];
     Check([usb inspectPhone:&error]);
-    script(@"MWSelectiveBackup", @"echo '[=== ]  35%'\nexec /bin/sleep 30");
+    script(@"MWSelectiveBackup", @"echo '] 35%'\nexec /bin/sleep 30");
     __block BOOL running = NO;
     NSTimeInterval start = NSProcessInfo.processInfo.systemUptime;
     Check(![usb createBackupWithProgress:^(NSString *status) {
@@ -192,8 +281,10 @@ int main(void) { @autoreleasepool {
     Check(mkdir(base.fileSystemRepresentation, 0700) == 0);
     mocks();
     success();
+    telemetry();
     rejected();
     diagnostics();
+    backupHints();
     cancel();
     reclaim();
     Check([NSFileManager.defaultManager removeItemAtURL:base error:nil]);

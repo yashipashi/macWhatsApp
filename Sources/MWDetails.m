@@ -112,7 +112,6 @@ static NSString *MWReceiptTime(NSNumber *seconds) {
     info.messageText=MWL(@"Message information");
     info.informativeText=[NSString stringWithFormat:@"%@\n%@   %@\n%@   %@\n%@   %@\n%@",[_store authorForMessage:message],MWL(@"Sent"),MWReceiptTime(message[@"timestamp"]),MWL(@"Delivered"),MWReceiptTime(message[@"delivered_at"]),MWL(@"Read"),MWReceiptTime(message[@"read_at"]),MWL([message[@"status"] capitalizedString]) ?: @""];
     [info addButtonWithTitle:MWL(@"Done")];
-    [info addButtonWithTitle:MWL(@"Reload Earlier History")];
     MWAccount *owner=_active;
     if (watch) {
         NSScrollView *pane=[[NSScrollView alloc] initWithFrame:NSMakeRect(0,0,354,170)];
@@ -128,8 +127,6 @@ static NSString *MWReceiptTime(NSNumber *seconds) {
     [info beginSheetModalForWindow:_window completionHandler:^(NSModalResponse response) {
         if (watch) [owner send:@{@"type":@"WatchReceipts"}];
         self->_receiptText=nil; self->_receiptID=nil;
-        if (response==NSAlertSecondButtonReturn && self->_active==owner && [chat isEqual:self->_store.selection])
-            [self send:@{@"type":@"ReloadHistory",@"chat":chat,@"message":mid}];
     }];
 }
 - (void)receipts:(MWRow *)item {

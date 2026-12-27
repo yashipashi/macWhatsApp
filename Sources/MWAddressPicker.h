@@ -3,14 +3,20 @@
 NS_ASSUME_NONNULL_BEGIN
 
 @interface MWAddressPicker : NSWindow
-/// The callback runs only on an explicit Save, including an empty selection.
+/// When present, invalidate the sheet if a displayed chat becomes private.
+@property (nonatomic, copy, nullable) BOOL (^canRemainOpen)(void);
+
+/// One sheet, with independent selections for each service. Both dictionaries
+/// contain matched, suggested and included arrays. Messages adds handles,
+/// noHistory (display only) and optional related handles (review only).
+/// WhatsApp adds labels keyed by chat ID. Either source can supply a
+/// contactsHint alongside messagesHint. A missing service contributes no
+/// rows. Only Save returns a result, including when all are unchecked.
 + (void)presentIn:(NSWindow *)window
           contact:(NSString *)name
-          handles:(NSArray<NSString *> *)handles
-          matched:(NSArray<NSString *> *)matched
-        suggested:(NSArray<NSString *> *)suggested
-         included:(NSArray<NSString *> *)included
-       completion:(void (^)(NSArray<NSString *> *chosen))completion;
+         messages:(nullable NSDictionary *)messages
+         whatsApp:(nullable NSDictionary *)whatsApp
+       completion:(void (^)(NSArray<NSString *> *messages, NSArray<NSString *> *whatsApp))completion;
 @end
 
 NS_ASSUME_NONNULL_END

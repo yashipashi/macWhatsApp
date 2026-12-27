@@ -148,10 +148,9 @@ static void testTranscript(void) {
     for (NSString *name in @[@"reply",@"react",@"edit",@"forward",@"star",@"pin",@"revoke",@"delete",@"download",@"played"])
         [view notify:name message:mixed[5] value:nil];
     assert(!events.count);
-    [view notify:@"older" message:mixed[5] value:nil];
     [view notify:@"nearTop" message:mixed[5] value:nil];
     [view notify:@"reply" message:mixed[6] value:nil];
-    assert(([events isEqual:@[@"older",@"nearTop",@"reply"]]));
+    assert(([events isEqual:@[@"nearTop",@"reply"]]));
 
     [view selectFromRow:6 offset:5 toRow:1 offset:0];
     NSString *log=@"[9:09, 8/18/2026] נועה: מה שלומך?\n[9:10, 8/18/2026] נועה: טוב\n"
@@ -185,7 +184,7 @@ static void testTranscript(void) {
     }
     [events removeAllObjects];
     [view historyKey:115]; // Home paginates even when the first row is read-only.
-    assert([events isEqual:@[@"older"]]);
+    assert([events isEqual:@[@"nearTop"]]);
     puts("PASS medium and time headings, grouping, read-only menus, mixed forwarding, Hebrew selection and WhatsApp-only restore");
 
     [window setContentSize:NSMakeSize(390,940)];

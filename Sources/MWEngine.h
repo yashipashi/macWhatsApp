@@ -3,10 +3,6 @@
 // Logical expressions in Objective-C have type int. Boxing them directly
 // produces JSON 0/1, which is not a Boolean to Rust (including privacy flags).
 static inline NSNumber *MWBool(BOOL value) { return value ? @YES : @NO; }
-static inline NSDictionary *MWPrefetch(BOOL on, NSString *focused) {
-    return focused.length ? @{@"type":@"SetHistoryPrefetch",@"on":MWBool(on),@"focused":focused}
-                          : @{@"type":@"SetHistoryPrefetch",@"on":MWBool(on)};
-}
 NSString *MWCommandJSON(NSDictionary *command);
 
 @interface MWEngine : NSObject
@@ -14,7 +10,7 @@ NSString *MWCommandJSON(NSDictionary *command);
 @property (nonatomic) BOOL inCall;
 - (instancetype)initWithAccountID:(NSString *)identifier;
 - (void)start;
-// Synchronous only for the dedicated iPhone import queue.
+// Synchronous local archive work. Call only from a background queue.
 - (NSDictionary *)phoneArchive:(NSDictionary *)request;
 - (void)send:(NSDictionary *)command;
 - (NSImage *)frame:(BOOL)local;
