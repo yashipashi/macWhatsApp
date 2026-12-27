@@ -46,6 +46,10 @@ NS_ASSUME_NONNULL_BEGIN
 - (NSDictionary *)whatsAppMatchesForPhone:(nullable NSString *)phone name:(nullable NSString *)name
                                 savedName:(nullable NSString *)savedName
                                     chats:(NSDictionary<NSString *, NSDictionary *> *)chats;
+
+/// All automatic matches in a roster including the primary chats. Same rules
+/// as the picker, without a full rescan for each possible primary.
+- (NSDictionary<NSString *, NSArray<NSString *> *> *)automaticWhatsAppLinks:(NSDictionary<NSString *, NSDictionary *> *)chats;
 @end
 
 NS_ASSUME_NONNULL_END

@@ -12,23 +12,23 @@
 
 // Defaults contain only a folder bookmark and opaque decisions. Never persist
 // contact cards, handle strings, Apple message text or temporary SQL results.
-static NSString *MWHistoryKey(NSString *uid) { return [uid stringByAppendingString:@".MessagesHistory"]; }
+NSString *MWHistoryKey(NSString *uid) { return [uid stringByAppendingString:@".MessagesHistory"]; }
 static NSString *MWAddressID(NSString *text) {
     NSData *data=[text dataUsingEncoding:NSUTF8StringEncoding];
     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256(data.bytes,(CC_LONG)data.length,digest);
     return [[NSData dataWithBytes:digest length:sizeof(digest)] base64EncodedStringWithOptions:0];
 }
-static NSString *MWAddressKey(NSString *jid) { return MWAddressID([@"chat/" stringByAppendingString:jid]); }
-static NSString *MWDecision(NSString *jid,NSString *handle) {
+NSString *MWAddressKey(NSString *jid) { return MWAddressID([@"chat/" stringByAppendingString:jid]); }
+NSString *MWDecision(NSString *jid,NSString *handle) {
     return MWAddressID([NSString stringWithFormat:@"address/%@/%@",jid,handle]);
 }
 // Absence of the preference is intentional. Existing connections should
 // get the same default as new ones without rewriting prior address choices.
-static BOOL MWAutoPair(NSDictionary *config) {
+BOOL MWAutoPair(NSDictionary *config) {
     return !config[@"autoPair"] || [config[@"autoPair"] boolValue];
 }
-static NSDictionary *MWMatchedAddresses(NSDictionary *raw, BOOL enabled, NSString *name, NSArray *otherNames) {
+NSDictionary *MWMatchedAddresses(NSDictionary *raw, BOOL enabled, NSString *name, NSArray *otherNames) {
     NSArray *additional=raw[@"automatic"];
     if (!enabled) {
         // A verified phone still identifies its own Messages thread. Other
@@ -56,7 +56,7 @@ static NSDictionary *MWMatchedAddresses(NSDictionary *raw, BOOL enabled, NSStrin
     result[@"suggested"]=remaining.copy;
     return result.copy;
 }
-static NSArray *MWIncluded(NSString *jid,NSArray *handles,NSArray *matched,NSDictionary *decisions) {
+NSArray *MWIncluded(NSString *jid,NSArray *handles,NSArray *matched,NSDictionary *decisions) {
     if (!decisions.count) return matched;
     NSMutableOrderedSet *set=[NSMutableOrderedSet orderedSetWithArray:matched];
     for (NSString *address in handles) {
@@ -184,7 +184,7 @@ static const NSUInteger MWApplePage=160;
     // Size and modification times are a fast hint, not a transaction ID.
     // Recheck the open chat periodically even when the WAL stamp is unchanged.
     BOOL recheck=now-s.lastRead>=30;
-    if (poll && now-s.lastMediaCheck>=15) {
+    if (poll && now-s.lastMediaCheck>=5) {
         visible=_transcript.visibleMessages;
         s.lastMediaCheck=now;
     }
@@ -209,10 +209,7 @@ static const NSUInteger MWApplePage=160;
         if (poll && !needRoster && !recheck && revision.count && [stamp isEqual:revision]) {
             BOOL refresh=NO;
             for (NSDictionary *row in visible) {
-                if (![row[@"apple"] boolValue]) continue;
-                NSDictionary *content=row[@"content"];
-                if ([row[@"appleUnavailable"] boolValue] ||
-                    (content[@"media"] && !MWAppleAttachmentIsCurrent(content))) {
+                if (MWAppleAttachmentNeedsRefresh(row)) {
                     refresh=YES;
                     break;
                 }
@@ -327,6 +324,11 @@ static const NSUInteger MWApplePage=160;
                 return;
             }
             BOOL first=!s.ready; s.ready=YES;
+            if (poll && !older && !first) {
+                NSDictionary *change=@{@"type":@"AppleChanged",@"chat":jid};
+                if (app->_spotSession) [app spotlightEvent:change];
+                if (app->_chatScan) [app invalidateChatSearchForEvent:change];
+            }
             BOOL atEnd=first && !app->_active.pendingMessage && [app->_transcript atBottom];
             [app render];
             if (atEnd && [app currentMessagesSession:s]) [app->_transcript scrollToBottom];
@@ -346,9 +348,11 @@ static const NSUInteger MWApplePage=160;
         _locked) return;
     BOOL allowed=[s.config[@"contacts"] boolValue] && [CNContactStore authorizationStatusForEntityType:CNEntityTypeContacts]==CNAuthorizationStatusAuthorized;
     if (s.contactsAuthorized!=allowed) {
+        if (_sidebarLinks) [self resetSidebarLinks];
         [self resetMessagesSession]; [self render]; return;
     }
     if (s.retryAfter>NSProcessInfo.processInfo.systemUptime) return;
+    if (_yearHistory) [self refreshYearAttachments];
     if (s.whatsAppOnly && s.ready && s.index && s.rosterRevision==_store.nameRevision &&
         s.rosterCount==_store.chats.count) return;
     [self loadMessagesSession:s older:NO poll:s.ready];
@@ -477,6 +481,8 @@ static NSString *ContactsHint(MWMessagesSession *s) {
             config[key]=choices;
             [Prefs setObject:config forKey:MWHistoryKey(s.uid)];
         }
+        if (self->_sidebarLinks) [self resetSidebarLinks];
+        if (self->_spotSession) [self forgetSpotlight];
         if (whatsApp) [self recordLinkedChatChoices:chats previous:whatsApp[@"included"] forChat:s.jid];
         [self resetMessagesSession]; [self render];
     }];
@@ -590,6 +596,8 @@ static NSString *ContactsHint(MWMessagesSession *s) {
                 BOOL allowed=contacts && [CNContactStore authorizationStatusForEntityType:CNEntityTypeContacts]==CNAuthorizationStatusAuthorized;
                 NSMutableDictionary *connection=options.mutableCopy;
                 connection[@"folder"]=bookmark;
+                if (self->_sidebarLinks) [self resetSidebarLinks];
+                if (self->_spotSession) [self forgetSpotlight];
                 [Prefs setObject:connection forKey:MWHistoryKey(account.uid)];
                 [self resetMessagesSession]; [self render]; self->_messagesSession.announce=YES;
                 [self toast:contacts&&!allowed ? @"Contacts unavailable. Matching phone numbers only." : @"Messages connected. Replies still go through WhatsApp."];
@@ -650,6 +658,8 @@ static NSString *ContactsHint(MWMessagesSession *s) {
             if (account!=self->_active || self->_locked || !self->_cover.hidden) return;
             NSMutableDictionary *updated=refresh ? config.mutableCopy : [NSMutableDictionary dictionary];
             [updated addEntriesFromDictionary:options];
+            if (self->_sidebarLinks) [self resetSidebarLinks];
+            if (self->_spotSession) [self forgetSpotlight];
             [Prefs setObject:updated forKey:key]; [self resetMessagesSession]; [self render];
             if (refresh) self->_messagesSession.announce=YES;
             if (disconnect) [self toast:@"Messages disconnected."];

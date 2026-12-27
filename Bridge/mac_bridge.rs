@@ -1146,12 +1146,16 @@ fn chat_value(chat: &Chat) -> Value {
 }
 
 // Don't inflate JPEG thumbnails to arrays of JSON numbers. All protocol keys stay in the archive.
-fn message_value(mut message: Message) -> Value {
+fn message_value(message: Message) -> Value {
+    serialize_message(message, false)
+}
+
+pub(crate) fn serialize_message(mut message: Message, search: bool) -> Value {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     let poster = message
         .thumbnail
         .take()
-        .filter(|b| b.len() <= 32 * 1024 && b.starts_with(&[0xff, 0xd8, 0xff]));
+        .filter(|b| !search && b.len() <= 32 * 1024 && b.starts_with(&[0xff, 0xd8, 0xff]));
     if let crate::model::Content::Interactive {
         card: Some(card), ..
     } = &mut message.content
@@ -1165,7 +1169,7 @@ fn message_value(mut message: Message) -> Value {
     // Preserve the original media type in SQLCipher for a later USB retry.
     // Without a file or WhatsApp download keys, display an honest placeholder.
     let media = &dto["content"]["media"];
-    if media["mime"] == "application/x-mw-backup" && media["path"].is_null() {
+    if !search && media["mime"] == "application/x-mw-backup" && media["path"].is_null() {
         let label = dto["content"]["file_name"]
             .as_str()
             .or_else(|| dto["content"]["kind"].as_str())
@@ -1841,6 +1845,7 @@ mod tests {
         let mut sample = row.clone();
         sample.thumbnail = Some(vec![255, 216, 255]);
         assert_eq!(message_value(sample.clone())["poster"], "/9j/");
+        assert!(serialize_message(sample.clone(), true).get("poster").is_none());
         sample.thumbnail = Some(vec![255; 33 * 1024]);
         assert!(message_value(sample).get("poster").is_none());
         let mut event = h

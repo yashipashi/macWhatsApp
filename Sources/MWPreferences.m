@@ -268,8 +268,8 @@ static CGFloat fontRowCenter(NSUInteger row) { return 262-76*row; }
             if ([v respondsToSelector:@selector(refreshLanguage)]) [(NSButton *)v refreshLanguage];
     [self refreshAppearanceControls];
     _plus.identifier=_emoji.identifier=nil;
-    _search.placeholderString=_finding?MWL(@"Find in this conversation"):MWL(@"Search");
-    _search.accessibilityLabel=MWL(@"Search chats and messages");
+    _search.placeholderString=_search.accessibilityLabel=MWL(@"Search chats");
+    _chatSearch.placeholderString=_chatSearch.accessibilityLabel=MWL(@"Find in Chat");
     _input.accessibilityLabel=MWLC(@"composer field",@"Message");
     _emptyTitle.stringValue=MWL(@"Your messages");
     _emptyHint.stringValue=MWL(@"Select a conversation or press ⌘N to start a chat.");
@@ -364,6 +364,12 @@ static CGFloat fontRowCenter(NSUInteger row) { return 262-76*row; }
     action(privacy,@"Account privacy…",self,@selector(fetchPrivacy:),16,108,209).enabled=!_demo;
     action(privacy,@"Blocked contacts…",self,@selector(blockedContacts:),235,108,208).enabled=!_demo;
     hint(privacy,@"Changes to your account privacy and blocked contacts apply on your other linked devices.",48);
+
+    action(privacy,@"Spotlight…",self,@selector(spotlightSettings:),16,9,154).enabled=!_demo;
+    NSTextField *spot=MWLabel(@"",12,NSFontWeightRegular);
+    spot.textColor=NSColor.secondaryLabelColor;
+    put(privacy,spot,179,14,311,21);
+    _spotStatus=spot; [self refreshSpotlightStatus];
 
     NSView *profile=tab(pages,@"Profile");
     title(profile,@"Your WhatsApp profile",304);

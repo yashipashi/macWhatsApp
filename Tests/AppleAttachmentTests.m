@@ -1,4 +1,5 @@
 #import "MWAppleAttachment.h"
+#import <unistd.h>
 #import <AudioToolbox/AudioToolbox.h>
 #import <AVFoundation/AVFoundation.h>
 #import <ImageIO/ImageIO.h>
@@ -140,6 +141,9 @@ int main(void) {
         NSDictionary *image=nil;
         for (NSString *address in @[@"Attachments/ab/My photo.jpg",@"~/Library/Messages/Attachments/ab/My photo.jpg",
               @"/Users/synthetic/Library/Messages/Attachments/ab/My photo.jpg",
+              @"/System/Volumes/Data/Users/synthetic/Library/Messages/Attachments/ab/My photo.jpg",
+              @"/private/var/mobile/Library/SMS/Attachments/ab/My photo.jpg",
+              @"Library/Messages/Attachments/ab/My photo.jpg",
               @"file:///Users/synthetic/Library/Messages/Attachments/ab/My%20photo.jpg",photo.path,photo.absoluteString]) {
             image=MWAppleAttachment(dir,address,@"../bad",nil,nil);
             assert([image[@"kind"] isEqual:@"image"] && [image[@"name"] isEqual:@"My photo.jpg"]);
@@ -149,6 +153,28 @@ int main(void) {
             assert([MWAppleAttachmentPrefix(image,bytes.length) isEqual:bytes]);
             assert(!MWAppleAttachmentPrefix(image,bytes.length-1));
         }
+        NSString *reason=nil;
+        NSString *escaped=@"~/Library/Messages/Attachments/ab/My%20photo.jpg";
+        assert(!MWAppleResolveAttachment(dir,escaped,@"Other.jpg",nil,nil,&reason));
+        assert([reason containsString:@"missing"]);
+        assert(MWAppleResolveAttachment(dir,escaped,@"My photo.jpg",nil,nil,&reason) && !reason);
+        assert(!MWAppleResolveAttachment(dir,@"Attachments/ab/..%2FMy%20photo.jpg",@"../My photo.jpg",nil,nil,&reason));
+        assert(!MWAppleResolveAttachment(dir,nil,@"My photo.jpg",nil,nil,&reason));
+        assert([reason containsString:@"no local file path"]);
+        NSURL *pending=[base URLByAppendingPathComponent:@"pending.jpg"];
+        assert([NSData.data writeToURL:pending atomically:YES]);
+        assert(!MWAppleResolveAttachment(dir,pending.path,nil,nil,nil,&reason));
+        assert([reason containsString:@"Not downloaded"]);
+        assert(chmod(photo.fileSystemRepresentation,0000)==0);
+        if (getuid()!=0) {
+            assert(!MWAppleResolveAttachment(dir,photo.path,nil,nil,nil,&reason));
+            assert([reason containsString:@"denied"]);
+        }
+        assert(chmod(photo.fileSystemRepresentation,0600)==0);
+        image=MWAppleResolveAttachment(dir,photo.path,nil,nil,nil,&reason);
+        assert(image && !reason);
+        assert((MWAppleAttachmentNeedsRefresh(@{@"apple":@YES,@"appleUnavailable":@YES})));
+        assert((!MWAppleAttachmentNeedsRefresh(@{@"apple":@YES,@"content":image})));
         assert(!MWAppleAttachmentIsCurrent(@{@"media":@{@"path":photo.path}}));
         NSURL *voice=[base URLByAppendingPathComponent:@"Audio Message.caf"];
         @autoreleasepool { caf(voice); }
@@ -180,6 +206,7 @@ int main(void) {
             assert(!MWAppleAttachment(dir,unsafe,nil,nil,nil));
         assert([jpeg(30,20) writeToURL:photo atomically:YES]);
         assert(!MWAppleAttachmentIsCurrent(image) && !MWAppleAttachmentPrefix(image,bytes.length));
+        assert((MWAppleAttachmentNeedsRefresh(@{@"apple":@YES,@"content":image})));
         NSDictionary *fresh=MWAppleAttachment(dir,photo.path,nil,nil,nil);
         assert([fresh[@"media"][@"width"] integerValue]==30 && [fresh[@"media"][@"height"] integerValue]==20);
         assert([fm removeItemAtURL:photo error:NULL]);

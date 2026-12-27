@@ -94,6 +94,10 @@
         [_yearHistory jumpToMessage:mid source:source time:timestamp];
     } else if (!apple && [source isEqual:primary]) [self showChat:primary message:mid];
 }
+- (void)refreshYearAttachments {
+    if (_yearHistory.apple && _yearHistory.rows.count && [self currentYearHistory:_yearHistory])
+        [_yearHistory refreshVisibleAttachments:_transcript.visibleMessages];
+}
 - (void)selectHistoryTime:(long long)timestamp {
     if (![self currentYearHistory:_yearHistory]) return;
     if (timestamp==0) {

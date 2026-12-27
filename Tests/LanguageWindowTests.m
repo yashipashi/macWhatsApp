@@ -350,8 +350,9 @@ static NSMenuItem *appearanceItem(NSMenu *menu,SEL action,NSString *choice) {
         CHECK(appearanceItem(NSApp.mainMenu,@selector(lock:),nil).target==self);
         CHECK(appearanceItem(NSApp.mainMenu,@selector(terminate:),nil));
         CHECK([_heading.stringValue isEqual:MWL(@"Chats")]);
-        CHECK([_search.placeholderString isEqual:MWL(@"Search")]);
-        CHECK([_search.accessibilityLabel isEqual:MWL(@"Search chats and messages")]);
+        CHECK([_search.placeholderString isEqual:MWL(@"Search chats")]);
+        CHECK([_search.accessibilityLabel isEqual:MWL(@"Search chats")]);
+        CHECK([_chatSearch.placeholderString isEqual:MWL(@"Find in Chat")]);
         NSArray *filters=@[@"All",@"Unread",@"Favorites",@"Groups"];
         CHECK(_chips.count==filters.count);
         for (NSUInteger i=0;i<filters.count;i++) {

@@ -3,8 +3,8 @@
 
 // These edges change a local view only. Never rewrite a chat, redirect a send,
 // or follow an edge transitively. A manually linked number can be reassigned.
-static NSString *LinkKey(NSString *uid) { return [uid stringByAppendingString:@".WhatsAppHistoryLinks"]; }
-static NSString *LinkID(NSString *owner, NSString *chat) {
+NSString *MWLinkKey(NSString *uid) { return [uid stringByAppendingString:@".WhatsAppHistoryLinks"]; }
+NSString *MWLinkID(NSString *owner, NSString *chat) {
     NSData *data=[[NSString stringWithFormat:@"wa-history/%@/%@",owner,chat] dataUsingEncoding:NSUTF8StringEncoding];
     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256(data.bytes,(CC_LONG)data.length,digest);
@@ -26,7 +26,7 @@ static NSString *Label(MWStore *store, NSString *jid) {
 
 // Build 23 stored explicit inclusions as an array. New choices can also
 // veto an automatic match. Never persist Contacts suggestions as decisions.
-static NSDictionary *Decisions(id value) {
+NSDictionary *MWLinkDecisions(id value) {
     if ([value isKindOfClass:NSDictionary.class]) return value;
     NSMutableDictionary *choices=[NSMutableDictionary dictionary];
     if ([value isKindOfClass:NSArray.class])
@@ -59,10 +59,10 @@ static NSDictionary *Decisions(id value) {
         ![cache[@"owner"] isEqual:owner] || ![cache[@"matched"] isEqual:matched] ||
         [cache[@"revision"] unsignedIntegerValue]!=_store.nameRevision ||
         [cache[@"count"] unsignedIntegerValue]!=_store.chats.count) {
-        NSDictionary *choices=Decisions([Prefs dictionaryForKey:LinkKey(_active.uid)][LinkID(owner,jid)]);
+        NSDictionary *choices=MWLinkDecisions([Prefs dictionaryForKey:MWLinkKey(_active.uid)][MWLinkID(owner,jid)]);
         NSMutableSet *ids=[NSMutableSet setWithArray:matched];
         if (choices.count) for (NSString *other in _store.chats) {
-            NSNumber *include=choices[LinkID(owner,other)];
+            NSNumber *include=choices[MWLinkID(owner,other)];
             if (include.boolValue) [ids addObject:other];
             else if (include) [ids removeObject:other];
         }
@@ -80,15 +80,15 @@ static NSDictionary *Decisions(id value) {
     NSMutableSet *changed=selected.mutableCopy;
     [changed unionSet:before];
     NSString *owner=_store.me[@"id"];
-    NSString *key=LinkKey(_active.uid), *identity=LinkID(owner,primary);
+    NSString *key=MWLinkKey(_active.uid), *identity=MWLinkID(owner,primary);
     NSMutableDictionary *links=[[Prefs dictionaryForKey:key] mutableCopy] ?: [NSMutableDictionary dictionary];
-    NSMutableDictionary *choices=Decisions(links[identity]).mutableCopy;
+    NSMutableDictionary *choices=MWLinkDecisions(links[identity]).mutableCopy;
     for (NSString *jid in changed) {
         BOOL include=[selected containsObject:jid];
         if ([jid isEqual:primary] || !Eligible(_store,jid) || include==[before containsObject:jid]) continue;
         // An explicit unlink still applies when Contacts or automatic
         // matching comes back later, even for a formerly manual link.
-        choices[LinkID(owner,jid)]=@(include);
+        choices[MWLinkID(owner,jid)]=@(include);
     }
     if (choices.count) links[identity]=choices.copy;
     else [links removeObjectForKey:identity];

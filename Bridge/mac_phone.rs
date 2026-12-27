@@ -219,7 +219,12 @@ impl Worker {
         for message in &mut messages {
             self.polish(message);
         }
-        Ok(json!({"messages":crate::mac_bridge::messages(messages),"more":more}))
+        let search = request["search"].as_bool() == Some(true);
+        let rows: Vec<Value> = messages
+            .into_iter()
+            .map(|m| crate::mac_bridge::serialize_message(m, search))
+            .collect();
+        Ok(json!({"messages":rows,"more":more}))
     }
 
     fn mac_shared_request(
@@ -651,6 +656,8 @@ mod tests {
             );
             assert_eq!(result["more"], more);
         };
+        check(w.mac_phone_request(request.clone()), &["middle", "z"], true);
+        request["search"] = json!(true);
         check(w.mac_phone_request(request.clone()), &["middle", "z"], true);
         request["cursor"] = json!("z");
         check(w.mac_phone_request(request.clone()), &["a", "after"], false);

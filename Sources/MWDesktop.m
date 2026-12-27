@@ -210,12 +210,12 @@
     [self send:@{@"type":@"SetArchived",@"chat":chat,@"value":MWBool(![_store.chats[chat][@"archived"] boolValue])}];
 }
 - (void)updateSidebar {
-    _sidebar.hidden=!_cover.hidden || (_collapsed && _store.selection && !_finding && !_store.search.length);
+    _sidebar.hidden=!_cover.hidden || (_collapsed && _store.selection && !_store.search.length);
     _root.needsLayout=YES;
 }
 - (void)toggleSidebar:(id)sender {
     if (_locked || !_store.selection) return;
-    if (_store.search.length || _finding) [self filter:@"All"];
+    if (_store.search.length) [self filter:@"All"];
     _collapsed=!_collapsed; [self updateSidebar];
 }
 - (void)applyZoom {
@@ -402,7 +402,7 @@
     [self resetMessagesSession];
     [_transcript showMessages:@[] chat:@""];
     [_muteExpiryTimer invalidate]; _muteExpiryTimer=nil;
-    _locked=YES; [self dismissDetails]; _store.unlocked=NO; _filter=@"All"; _store.search=@""; _search.stringValue=@""; _finding=NO;
+    _locked=YES; [self dismissDetails]; _store.unlocked=NO; _filter=@"All"; _store.search=@""; _search.stringValue=@""; [self resetChatSearch];
     [_preferences orderOut:nil]; _preferences=nil; _notice.hidden=YES; _shownChat=nil;
     [_window makeFirstResponder:nil]; _input.string=@"";
     for (MWAccount *a in _accounts) {

@@ -3,10 +3,10 @@ export PATH := $(HOME)/.cargo/bin:/opt/homebrew/bin:/opt/homebrew/opt/rustup/bin
 export MACOSX_DEPLOYMENT_TARGET := 14.0
 CC := xcrun clang
 FLAGS := -O2 -fobjc-arc -fblocks -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -ISources -IBridge
-LINK := -lsqlite3 -framework Contacts -framework Security -framework Cocoa -framework LocalAuthentication -framework UserNotifications -framework AVKit -framework AVFoundation -framework QuartzCore -framework ImageIO -framework CoreMedia -framework CoreImage -framework CoreGraphics -framework UniformTypeIdentifiers -framework AudioToolbox -framework Quartz -framework QuickLookThumbnailing
+LINK := -framework CoreSpotlight -framework PDFKit -lz -lsqlite3 -framework Contacts -framework Security -framework Cocoa -framework LocalAuthentication -framework UserNotifications -framework AVKit -framework AVFoundation -framework QuartzCore -framework ImageIO -framework CoreMedia -framework CoreImage -framework CoreGraphics -framework UniformTypeIdentifiers -framework AudioToolbox -framework Quartz -framework QuickLookThumbnailing
 # The hardened client only loads system libraries, even without an Apple Team ID.
 ENGINE_LIB := build/zapfast-main/target/release/libzapfast.a
-ENGINE_LINK := $(ENGINE_LIB) -Wl,-dead_strip -Wl,-exported_symbol,_mw_* -Wl,-u,_mw_animated_read -Wl,-u,_mw_animated_free -Wl,-u,_mw_copy_line -Wl,-u,_mw_decode_voice -Wl,-u,_mw_free_voice -framework SystemConfiguration -framework OpenGL -framework ApplicationServices -framework CoreVideo -framework Carbon -framework CoreLocation -framework Metal -framework CoreText -framework ServiceManagement -framework CoreAudio -framework ColorSync -framework CoreServices -lc++ -liconv -lz
+ENGINE_LINK := $(ENGINE_LIB) -Wl,-dead_strip -Wl,-exported_symbol,_mw_* -Wl,-u,_mw_animated_read -Wl,-u,_mw_animated_free -Wl,-u,_mw_copy_line -Wl,-u,_mw_decode_voice -Wl,-u,_mw_free_voice -framework SystemConfiguration -framework OpenGL -framework ApplicationServices -framework CoreVideo -framework Carbon -framework CoreLocation -framework Metal -framework CoreText -framework ServiceManagement -framework CoreAudio -framework ColorSync -framework CoreServices -lc++ -liconv
 SRC := $(wildcard Sources/*.m)
 APPLE_MEDIA := Sources/MWAppleAttachment.m Sources/MWAppleLocation.m
 .PHONY: configure-signing check-signing signing-test app preview demo test bridge-test check-live verify-live verify-preview benchmark stage engine fetch
@@ -39,8 +39,8 @@ check-live: stage
 	bash Bridge/cargo.sh test --locked --lib -- mac_archive::tests mac_history::tests mac_phone::tests mac_bridge::tests mac_copy::tests mac_desktop::tests animation::mac_animated::tests app_lock::tests sticker_pace::tests
 	$(MAKE) app
 	$(MAKE) verify-live
-LIVE_DIR := $(if $(filter 1,$(MW_STAGE_UPDATE)),build/Update-0.1.3-25,build)
-verify-preview: LIVE_DIR := build/Preview-0.1.3-25
+LIVE_DIR := $(if $(filter 1,$(MW_STAGE_UPDATE)),build/Update-0.1.3-26,build)
+verify-preview: LIVE_DIR := build/Preview-0.1.3-26
 verify-live verify-preview:
 	bash Bridge/signing.sh $(if $(filter verify-preview,$@),verify-preview,verify) $(LIVE_DIR)/macWhatsApp.app
 	$(MAKE) test-runtime LIVE_DIR="$(LIVE_DIR)"
@@ -52,7 +52,7 @@ test-runtime:
 	./$(LIVE_DIR)/animated-tests
 benchmark:
 	cd Benchmarks && ./run.sh
-test: demo phone-test signing-test messages-test reader-test session-test year-test
+test: demo phone-test signing-test messages-test reader-test session-test year-test search-test
 	$(CC) $(FLAGS) -DMW_DEMO=0 -fsyntax-only $(SRC)
 	$(CC) $(FLAGS) Sources/MWLocalization.m Sources/MWStore.m Sources/MWEngine.m Tests/StoreTests.m -DMW_DEMO=1 $(LINK) -o build/store-tests
 	./build/store-tests
@@ -141,3 +141,17 @@ year-test:
 	@mkdir -p build
 	$(CC) $(FLAGS) -DMW_DEMO=1 Sources/MWLocalization.m Sources/MWStore.m Sources/MWEngine.m Sources/MWTimeline.m Sources/MWYearHistory.m Sources/MWHistoryNavigation.m Sources/MWLinkedChats.m Sources/MWAppleContacts.m Sources/MWAddressPicker.m Sources/MWTranscript.m Sources/MWThumbnails.m $(APPLE_MEDIA) Sources/MWAnimated.m Sources/MWFormatting.m Sources/MWCopy.m Tests/YearHistoryTests.m $(LINK) -o build/year-tests
 	./build/year-tests
+
+.PHONY: search-test
+search-test:
+	mkdir -p build
+	$(CC) $(FLAGS) Sources/MWAppleAttachment.m Sources/MWDocumentSearch.m Tests/DocumentSearchTests.m $(LINK) -o build/document-search-tests
+	./build/document-search-tests
+	$(CC) $(FLAGS) Sources/MWConversationSearch.m Sources/MWTimeline.m Sources/MWDocumentSearch.m Sources/MWAppleAttachment.m Tests/ConversationSearchTests.m $(LINK) -o build/conversation-search-tests
+	./build/conversation-search-tests
+	$(CC) $(FLAGS) Sources/MWSpotlight.m Sources/MWTimeline.m Tests/SpotlightTests.m $(LINK) -o build/spotlight-tests
+	./build/spotlight-tests
+	$(CC) $(FLAGS) Sources/MWLocalization.m Sources/MWStore.m Sources/MWAppleContacts.m Sources/MWAppleReader.m $(APPLE_MEDIA) Sources/MWAddressPicker.m Sources/MWLinkedChats.m Sources/MWEmailSuggestions.m Sources/MWMessagesHistory.m Sources/MWTimeline.m Sources/MWSpotlightSources.m Tests/SpotlightSourcesTests.m $(LINK) -o build/spotlight-sources-tests
+	./build/spotlight-sources-tests
+	$(CC) $(FLAGS) Sources/MWSidebarLinks.m Tests/SidebarLinksTests.m $(LINK) -o build/sidebar-links-tests
+	./build/sidebar-links-tests

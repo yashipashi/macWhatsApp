@@ -6,6 +6,7 @@
 #import <sys/stat.h>
 #import <fcntl.h>
 #import <unistd.h>
+#import <errno.h>
 
 static BOOL PlainPath(NSString *path) {
     return [path isKindOfClass:NSString.class] && path.length && path.length<PATH_MAX &&
@@ -27,7 +28,12 @@ static NSString *RelativePath(NSString *root, NSString *folder, NSString *raw) {
         if (![path hasPrefix:@"/"]) return nil;
     }
     if (!PlainPath(path) || [path hasSuffix:@"/"]) return nil;
-    for (NSString *base in @[root,folder,@"~/Library/Messages"]) {
+    // Some migrated stores retain the iPhone or Data volume prefix.
+    // Map only the exact standard prefixes to the selected local tree.
+    if ([path hasPrefix:@"/System/Volumes/Data/Users/"])
+        path=[path substringFromIndex:@"/System/Volumes/Data".length];
+    for (NSString *base in @[root,folder,@"~/Library/Messages",@"Library/Messages",
+                              @"/private/var/mobile/Library/SMS",@"/var/mobile/Library/SMS",@"~/Library/SMS"]) {
         NSString *prefix=[base stringByAppendingString:@"/Attachments/"];
         if ([path hasPrefix:prefix]) return [path substringFromIndex:prefix.length];
     }
@@ -39,31 +45,53 @@ static NSString *RelativePath(NSString *root, NSString *folder, NSString *raw) {
     return nil;
 }
 
+static int Denied(int error, NSString **reason) {
+    if (reason) {
+        if (error==EPERM || error==EACCES) *reason=@"Access to the local attachment was denied";
+        else if (error==ENOENT) *reason=@"File missing from the Messages folder";
+        else if (error==ENODATA) *reason=@"Not downloaded · Open in Messages";
+        else *reason=@"Couldn’t verify the local attachment";
+    }
+    errno=error;
+    return -1;
+}
+
 // A descriptor walk avoids following even an intermediate symlink. Refuse
 // other mounts, hard links, devices, pipes and unmaterialized cloud files.
-static int OpenAttachment(NSString *root, NSString *relative, struct stat *metadata) {
-    if (!root.isAbsolutePath || !PlainPath(root) || !PlainPath(relative) || relative.isAbsolutePath) return -1;
+static int OpenAttachment(NSString *root, NSString *relative, struct stat *metadata, NSString **reason) {
+    if (!root.isAbsolutePath || !PlainPath(root) || !PlainPath(relative) || relative.isAbsolutePath)
+        return Denied(EINVAL,reason);
     int flags=O_RDONLY|O_NOFOLLOW_ANY|O_NONBLOCK|O_CLOEXEC;
     int fd=open(root.fileSystemRepresentation,flags|O_DIRECTORY);
-    if (fd<0) return -1;
+    if (fd<0) return Denied(errno,reason);
     struct statfs fs;
     struct stat base;
-    if (fstatfs(fd,&fs) || !(fs.f_flags&MNT_LOCAL) || fstat(fd,&base)) { close(fd); return -1; }
+    if (fstatfs(fd,&fs) || !(fs.f_flags&MNT_LOCAL) || fstat(fd,&base)) {
+        close(fd); return Denied(EINVAL,reason);
+    }
     NSArray *parts=[@[@"Attachments"] arrayByAddingObjectsFromArray:relative.pathComponents];
     for (NSUInteger i=0;i<parts.count;i++) {
         BOOL last=i+1==parts.count;
         const char *component=[parts[i] fileSystemRepresentation];
         struct stat sb;
-        if (!component || fstatat(fd,component,&sb,AT_SYMLINK_NOFOLLOW) || sb.st_dev!=base.st_dev ||
-            (sb.st_flags&SF_DATALESS) || (last ? !S_ISREG(sb.st_mode) : !S_ISDIR(sb.st_mode))) {
-            close(fd); return -1;
+        if (!component || fstatat(fd,component,&sb,AT_SYMLINK_NOFOLLOW)) {
+            int error=component ? errno : EINVAL;
+            close(fd); return Denied(error,reason);
         }
+        if (sb.st_dev!=base.st_dev || (last ? !S_ISREG(sb.st_mode) : !S_ISDIR(sb.st_mode))) {
+            close(fd); return Denied(EINVAL,reason);
+        }
+        if (sb.st_flags&SF_DATALESS) { close(fd); return Denied(ENODATA,reason); }
         int next=openat(fd,component,flags|(last ? 0 : O_DIRECTORY));
+        int error=errno;
         close(fd);
-        if (next<0) return -1;
+        if (next<0) return Denied(error,reason);
         fd=next;
         if (fstat(fd,metadata) || metadata->st_dev!=base.st_dev || metadata->st_ino!=sb.st_ino ||
-            (last && (metadata->st_nlink!=1 || metadata->st_size<=0))) { close(fd); return -1; }
+            (last && metadata->st_nlink!=1)) { close(fd); return Denied(EINVAL,reason); }
+        if ((metadata->st_flags&SF_DATALESS) || (last && metadata->st_size<=0)) {
+            close(fd); return Denied(ENODATA,reason);
+        }
     }
     return fd;
 }
@@ -80,7 +108,7 @@ static int OpenCurrent(NSDictionary *content, struct stat *sb) {
     if (![root isKindOfClass:NSString.class] || ![path isKindOfClass:NSString.class]) return -1;
     NSString *prefix=[root stringByAppendingString:@"/Attachments/"];
     if (![path hasPrefix:prefix]) return -1;
-    int fd=OpenAttachment(root,[path substringFromIndex:prefix.length],sb);
+    int fd=OpenAttachment(root,[path substringFromIndex:prefix.length],sb,NULL);
     if (fd>=0 && ![Identity(*sb) isEqual:media[@"appleFile"]]) { close(fd); return -1; }
     return fd;
 }
@@ -91,6 +119,12 @@ BOOL MWAppleAttachmentIsCurrent(NSDictionary *content) {
     if (fd<0) return NO;
     close(fd);
     return YES;
+}
+
+BOOL MWAppleAttachmentNeedsRefresh(NSDictionary *row) {
+    if (![row[@"apple"] boolValue]) return NO;
+    NSDictionary *content=row[@"content"];
+    return [row[@"appleUnavailable"] boolValue] || (content[@"media"] && !MWAppleAttachmentIsCurrent(content));
 }
 
 NSData *MWAppleAttachmentPrefix(NSDictionary *content, NSUInteger maxBytes) {
@@ -172,16 +206,39 @@ static NSCache *MediaMetadata(void) {
 }
 
 NSDictionary *MWAppleAttachment(NSURL *folder, NSString *filename, NSString *name, NSString *mime, NSString *uti) {
+    return MWAppleResolveAttachment(folder,filename,name,mime,uti,NULL);
+}
+
+NSDictionary *MWAppleResolveAttachment(NSURL *folder, NSString *filename, NSString *name, NSString *mime,
+                                        NSString *uti, NSString **reason) {
+    if (reason) *reason=@"Couldn’t verify the local attachment";
+    if (![filename isKindOfClass:NSString.class] || !filename.length) {
+        if (reason) *reason=@"Unavailable · Messages has no local file path";
+        return nil;
+    }
     if (!folder.isFileURL || (folder.host.length && ![folder.host.lowercaseString isEqual:@"localhost"])) return nil;
     // Resolve the system's /var and /tmp aliases, never the Attachments tree.
     char parent[PATH_MAX];
-    if (!realpath(folder.URLByDeletingLastPathComponent.fileSystemRepresentation,parent)) return nil;
+    if (!realpath(folder.URLByDeletingLastPathComponent.fileSystemRepresentation,parent)) {
+        Denied(errno,reason); return nil;
+    }
     NSString *root=[[NSString stringWithUTF8String:parent] stringByAppendingPathComponent:folder.lastPathComponent];
     NSString *relative=RelativePath(root,folder.path,filename);
     if (!relative.length) return nil;
     struct stat sb;
-    int fd=OpenAttachment(root,relative,&sb);
-    if (fd<0) return nil;
+    NSString *failure=nil;
+    int fd=OpenAttachment(root,relative,&sb,&failure);
+    // A plain path can contain an escaped leaf even outside a file URL.
+    // Prefer a literal file. Decode once only when Messages independently
+    // supplies that exact transfer name, never changing the parent directory.
+    if (fd<0 && errno==ENOENT &&
+        ![filename.lowercaseString hasPrefix:@"file:"] && [relative.lastPathComponent containsString:@"%"] &&
+        PlainPath(name) && ![name containsString:@"/"] &&
+        [relative.lastPathComponent.stringByRemovingPercentEncoding isEqual:name]) {
+        relative=[relative.stringByDeletingLastPathComponent stringByAppendingPathComponent:name];
+        fd=OpenAttachment(root,relative,&sb,&failure);
+    }
+    if (fd<0) { if (reason) *reason=failure; return nil; }
     NSString *path=[[root stringByAppendingPathComponent:@"Attachments"] stringByAppendingPathComponent:relative];
     if (!PlainPath(name) || name.length>255 || [name containsString:@"/"]) name=relative.lastPathComponent;
     UTType *type=uti.length ? [UTType typeWithIdentifier:uti] : nil;
@@ -211,9 +268,14 @@ NSDictionary *MWAppleAttachment(NSURL *folder, NSString *filename, NSString *nam
         }
     }
     close(fd);
-    if (!kind) return nil;
+    if (!kind) {
+        if (reason) *reason=@"Local file couldn’t be decoded";
+        return nil;
+    }
     NSDictionary *result=@{@"kind":kind,@"name":name,@"file_name":name,@"seconds":@(seconds),
         @"media":@{@"path":path,@"size":@(sb.st_size),@"width":@(size.width),@"height":@(size.height),
                    @"appleRoot":root,@"appleFile":identity}};
-    return MWAppleAttachmentIsCurrent(result) ? result : nil;
+    if (!MWAppleAttachmentIsCurrent(result)) return nil;
+    if (reason) *reason=nil;
+    return result;
 }

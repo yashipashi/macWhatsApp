@@ -1,6 +1,7 @@
 #import "MWYearHistory.h"
 #import "MWTimeline.h"
 #import "MWAppleReader.h"
+#import "MWAppleAttachment.h"
 
 static const NSUInteger MWYearPage=80, MWYearCapacity=400;
 
@@ -136,6 +137,48 @@ static NSString *LinkedID(NSString *jid, NSString *mid) {
     more |= rows.count>limit || [apple[@"more"] boolValue];
     if (rows.count>limit) rows=[rows subarrayWithRange:NSMakeRange(older?rows.count-limit:0,limit)];
     return @{@"rows":rows,@"more":@(more && rows.count>0)};
+}
+// A historical window is independent of the live Messages page. Retry
+// visible attachments in place, even if downloading one did not touch the WAL.
+- (void)refreshVisibleAttachments:(NSArray *)visible {
+    if (!_apple || !_rows.count || !visible.count || _busy || _queue.operationCount) return;
+    NSArray *snapshot=_rows;
+    NSUInteger generation=_generation;
+    __weak typeof(self) weak=self;
+    [_queue addOperationWithBlock:^{
+        MWYearHistory *history=weak;
+        if (!history) return;
+        NSMutableDictionary *replacements=[NSMutableDictionary dictionary];
+        for (NSDictionary *item in visible) @autoreleasepool {
+            long long rid=[item[@"appleRow"] longLongValue];
+            if (rid<=0 || !item[@"appleDate"] || replacements[@(rid)] ||
+                ![item[@"chat"] isEqual:history.chat] || !MWAppleAttachmentNeedsRefresh(item)) continue;
+            // Seek directly before (original nanosecond, row ID) so even
+            // an album in a dense second costs only a single row lookup.
+            NSDictionary *edge=@{@"chat":history.chat,@"appleDate":item[@"appleDate"],@"appleRow":@(rid-1)};
+            NSDictionary *page=[history.apple pageAt:[item[@"timestamp"] longLongValue] older:NO cursor:edge limit:1 error:NULL];
+            NSDictionary *fresh=[page[@"messages"] firstObject];
+            if ([fresh[@"appleRow"] isEqual:@(rid)] && [fresh[@"appleDate"] isEqual:item[@"appleDate"]] &&
+                [fresh[@"chat"] isEqual:history.chat] && [fresh[@"apple"] boolValue])
+                replacements[@(rid)]=fresh;
+        }
+        if (!replacements.count) return;
+        dispatch_async(dispatch_get_main_queue(),^{
+            if (generation!=history->_generation || history.rows!=snapshot || history.busy) return;
+            NSMutableArray *updated=nil;
+            for (NSUInteger i=0;i<snapshot.count;i++) {
+                NSDictionary *old=snapshot[i];
+                if (!old[@"appleRow"]) continue;
+                NSDictionary *fresh=replacements[old[@"appleRow"]];
+                if (!fresh || ![old[@"id"] isEqual:fresh[@"id"]] || [fresh isEqual:old]) continue;
+                if (!updated) updated=snapshot.mutableCopy;
+                updated[i]=fresh;
+            }
+            if (!updated) return;
+            history->_rows=updated.copy; history.display=nil;
+            if (history.changed) history.changed(nil);
+        });
+    }];
 }
 - (void)invalidateLatest { _lastLive=nil; }
 - (void)refreshLatest:(NSArray *)live {

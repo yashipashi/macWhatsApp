@@ -4,6 +4,10 @@ Target snapshot [crmne/zapfast at 5898fb8](https://github.com/crmne/zapfast/tree
 
 ## What the tests establish
 
+Build 26 separates sidebar filtering from local conversation search. Generated tests exercise full-history paging, linked WhatsApp numbers, Messages albums, attachment names, document text, cancellation, privacy changes, draft preservation and exact jumps. Sidebar tests protect groups, separate archive states, pins, drafts and unread rows. Attachment tests cover migrated paths, late downloads, stale files and a photo refreshed in place inside a historical album.
+
+The optional Spotlight integration uses Core Spotlight and handles native result activation in the app. Tests use a substitute index to check batches, account isolation, source matching, updates, removals and navigation identifiers. Run `make search-test` for the isolated checks and `MW_SPOTLIGHT_STRESS=1 ./build/spotlight-tests` for the generated large archive. Those checks do not measure system indexing speed. Real Spotlight ranking and activation need an installed app on a Mac.
+
 Build 25 combines all linked histories in a nonmodal attachment window. Generated fixtures cover three-source paging, exact Apple album jumps, tied timestamps, sparse date ranges, Quick Look, right-click selection, local exports, list and grid sizing, and keeping the visible item in place as pages load. The conversation and browser use the same fast-scroll year dial. Synthetic contact cards cover duplicate numbers, uniquely confirmed addresses, shared mailboxes and conflicting choices.
 
 Build 24 uses one Contacts index and one Link Histories sheet for WhatsApp and Messages. Tests cover verified numbers on a single card, national spelling conflicts, unique saved full names, profile-only suggestions, busy or disconnected Messages, changing phone mappings, lock changes and saved exclusions across a new session. Replies keep the selected WhatsApp recipient.

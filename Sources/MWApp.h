@@ -37,7 +37,7 @@ static inline BOOL MWAutoMediaEnabled(NSUserDefaults *defaults, NSString *uid) {
 - (NSString *)name;
 @end
 
-@class MWAppleHistory, MWYearHistory, MWPinnedGrid, MWMessagesSession, MWMutedGroups;
+@class MWResolvedSidebar, MWSpotlightSession, MWConversationSearch, MWAppleHistory, MWYearHistory, MWPinnedGrid, MWMessagesSession, MWMutedGroups;
 @interface MWApp : NSObject <NSApplicationDelegate, NSWindowDelegate, NSTableViewDelegate, NSTableViewDataSource, NSSearchFieldDelegate, NSTextViewDelegate, UNUserNotificationCenterDelegate> {
     NSWindow *_window;
     MWPane *_root,*_rail,*_sidebar,*_header,*_editor,*_field,*_empty,*_cover,*_notice;
@@ -57,17 +57,23 @@ static inline BOOL MWAutoMediaEnabled(NSUserDefaults *defaults, NSString *uid) {
     MWAvatar *_avatar;
     NSTextField *_heading,*_subtitle,*_headerName,*_detail,*_placeholder,*_replyLabel,*_noticeText,*_emptyTitle,*_emptyHint;
     NSImageView *_emptyIcon;
-    NSSearchField *_search;
+    NSSearchField *_search,*_chatSearch;
+    MWPane *_chatResults;
+    MWConversationSearch *_chatScan;
+    MWSpotlightSession *_spotSession;
+    MWResolvedSidebar *_sidebarLinks;
+    NSString *_spotPending;
+    __weak NSTextField *_spotStatus;
     NSButton *_send,*_plus,*_emoji,*_record,*_cancel,*_more,*_video,*_new,*_options;
     NSArray<NSMenuItem *> *_nav,*_chips;
     NSMutableArray<MWAccount *> *_accounts;
     MWAccount *_active;
     MWStore *_store;
     NSArray<MWRow *> *_rows, *_renderedChats;
-    NSString *_filter,*_shownChat,*_localSearch,*_waitingForGIF;
+    NSString *_filter,*_shownChat,*_waitingForGIF;
     MWRow *_reply,*_editing;
     NSArray<NSURL *> *_files;
-    BOOL _sessionProxy,_documents,_once,_locked,_authenticating,_demo,_refreshing,_olderPending,_finding;
+    BOOL _sessionProxy,_documents,_once,_locked,_authenticating,_demo,_refreshing,_olderPending;
     NSTimer *_draftTimer,*_typingTimer,*_searchTimer,*_toastTimer,*_voiceTimer;
     AVAudioRecorder *_recorder;
     NSWindow *_preferences, *_sharedBrowser;
@@ -149,6 +155,21 @@ static inline BOOL MWAutoMediaEnabled(NSUserDefaults *defaults, NSString *uid) {
 - (void)sharedResults:(MWRow *)event;
 - (void)render;
 - (void)refreshList;
+- (NSArray *)sidebarChats:(NSArray *)chats;
+- (void)resetSidebarLinks;
+- (void)refreshYearAttachments;
+- (void)spotlightSettings:(id)sender;
+- (void)updateSpotlight;
+- (void)refreshSpotlightStatus;
+- (void)spotlightEvent:(NSDictionary *)event;
+- (void)forgetSpotlight;
+- (void)stopSpotlight;
+- (void)buildChatSearch;
+- (void)updateChatSearch;
+- (void)resetChatSearch;
+- (void)chatQueryChanged;
+- (BOOL)chatSearchCommand:(SEL)command;
+- (void)invalidateChatSearchForEvent:(NSDictionary *)event;
 - (NSMenu *)mutedGroupsMenu;
 - (void)backToChats:(id)sender;
 - (void)startChat:(NSString *)jid name:(NSString *)name;

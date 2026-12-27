@@ -289,58 +289,83 @@ static void registerAlias(NSMutableDictionary *aliases, NSString *verified) {
     return label && _names[label].count==1 && _fullNames[label].count==1 && nameParts(name).count>=2;
 }
 
-- (NSDictionary *)whatsAppMatchesForPhone:(NSString *)phone name:(NSString *)name
-                                savedName:(NSString *)savedName
-                                    chats:(NSDictionary<NSString *,NSDictionary *> *)chats {
-    NSString *target=directNumber(phone), *label=nameKey(name);
-    NSIndexSet *named=label ? _names[label] : nil;
+// With a primary, return matches and suggestions for the picker. For a
+// whole account, use the same pair test but only visit peers sharing a
+// verified phone or candidate card. No suggestions become automatic links.
+- (NSDictionary *)whatsAppLinksInRoster:(NSDictionary *)chats primary:(NSString *)primary {
     NSMutableDictionary *aliases=[NSMutableDictionary dictionary], *verified=[NSMutableDictionary dictionary];
     NSCountedSet *labels=[NSCountedSet set];
-    if (label) [labels addObject:label];
     NSMutableDictionary *names=[NSMutableDictionary dictionary];
-    registerAlias(aliases,target);
     for (NSString *jid in chats) @autoreleasepool {
         NSString *key=nameKey(chats[jid][@"name"]);
         if (key) { names[jid]=key; [labels addObject:key]; }
         // Never derive a number from the opaque JID, including numeric LIDs.
-        NSString *other=directNumber(chats[jid][@"phone"]);
-        if (!other) continue;
-        verified[jid]=other;
-        registerAlias(aliases,other);
+        NSString *phone=directNumber(chats[jid][@"phone"]);
+        if (phone) { verified[jid]=phone; registerAlias(aliases,phone); }
     }
-    NSUInteger owner;
-    NSIndexSet *cards=[self ownersOfNumber:target aliases:aliases named:named confirmed:&owner];
-    // Use the same full-name test as Messages when a number is missing
-    // from the card. A user-saved name must corroborate the chat label.
-    // Never use a remote profile name to pull in another WhatsApp archive.
-    BOOL (^byName)(NSString *,NSString *)=^BOOL(NSString *key,NSString *saved) {
-        return key && [labels countForObject:key]==1 && [key isEqual:nameKey(saved)] &&
-               [self uniqueFullName:saved key:key];
-    };
-    BOOL namedTarget=target && !cards.count && byName(label,savedName);
-    NSMutableArray *matched=[NSMutableArray array], *suggested=[NSMutableArray array];
-    for (NSString *jid in chats) @autoreleasepool {
-        NSString *other=verified[jid], *otherLabel=names[jid];
-        NSIndexSet *otherNames=otherLabel ? _names[otherLabel] : nil;
-        NSUInteger otherOwner;
-        NSIndexSet *otherCards=[self ownersOfNumber:other aliases:aliases named:otherNames confirmed:&otherOwner];
-        BOOL sameNumber=[target isEqual:other];
-        BOOL sameCard=owner!=NSNotFound && owner==otherOwner;
-        if (namedTarget && otherOwner!=NSNotFound && named.firstIndex==otherOwner) sameCard=YES;
-        if (owner!=NSNotFound && other && !otherCards.count && byName(otherLabel,chats[jid][@"savedName"]) &&
-            otherNames.firstIndex==owner) sameCard=YES;
-        // An explicit phone-to-LID mapping works without Contacts. A shared
-        // number or conflicting card evidence still requires manual review.
-        if (sameCard || (sameNumber && !cards.count &&
-                        (!named.count || !otherNames.count || overlap(named,otherNames)))) {
-            [matched addObject:jid];
-        } else if (sameNumber || [label isEqual:otherLabel] || overlap(cards,otherCards) ||
-                   overlap(named,otherCards) || overlap(cards,otherNames) || overlap(named,otherNames)) {
-            [suggested addObject:jid];
+    NSMutableDictionary *owners=[NSMutableDictionary dictionary], *namedOwners=[NSMutableDictionary dictionary];
+    NSMutableDictionary *cards=[NSMutableDictionary dictionary], *buckets=[NSMutableDictionary dictionary];
+    for (NSString *jid in verified) @autoreleasepool {
+        NSString *phone=verified[jid], *label=names[jid], *saved=chats[jid][@"savedName"];
+        NSIndexSet *named=label ? _names[label] : nil;
+        NSUInteger owner;
+        NSIndexSet *possible=[self ownersOfNumber:phone aliases:aliases named:named confirmed:&owner];
+        cards[jid]=possible;
+        if (owner!=NSNotFound) owners[jid]=@(owner);
+        // Only a saved unique full name can corroborate an unlisted
+        // number. Its peer must still have a verified card owner.
+        if (!possible.count && label && [labels countForObject:label]==1 &&
+            [label isEqual:nameKey(saved)] && [self uniqueFullName:saved key:label])
+            namedOwners[jid]=@(named.firstIndex);
+        if (!primary) for (id key in @[phone,owners[jid] ?: namedOwners[jid] ?: NSNull.null]) {
+            if (key==NSNull.null) continue;
+            if (!buckets[key]) buckets[key]=[NSMutableSet set];
+            [buckets[key] addObject:jid];
         }
     }
-    return @{@"matched":[matched sortedArrayUsingSelector:@selector(compare:)],
-             @"suggested":[suggested sortedArrayUsingSelector:@selector(compare:)]};
+    NSMutableDictionary *results=[NSMutableDictionary dictionary];
+    for (NSString *jid in primary ? @[primary] : verified.allKeys) @autoreleasepool {
+        NSString *phone=verified[jid], *label=names[jid];
+        NSIndexSet *named=label ? _names[label] : nil;
+        NSNumber *owner=owners[jid], *card=owner ?: namedOwners[jid];
+        NSMutableSet *peers=primary ? nil : [buckets[phone] mutableCopy];
+        if (card) [peers unionSet:buckets[card]];
+        NSMutableArray *matched=[NSMutableArray array], *suggested=[NSMutableArray array];
+        for (NSString *other in primary ? (id)chats : (id)peers) {
+            if ([other isEqual:jid]) continue;
+            NSString *otherLabel=names[other];
+            NSIndexSet *otherNames=otherLabel ? _names[otherLabel] : nil;
+            BOOL sameNumber=[phone isEqual:verified[other]];
+            BOOL sameCard=[owner isEqual:owners[other]] || [owner isEqual:namedOwners[other]] ||
+                          [namedOwners[jid] isEqual:owners[other]];
+            // An explicit phone-to-LID mapping works without Contacts. A shared
+            // number or conflicting card evidence still requires manual review.
+            if (sameCard || (sameNumber && ![cards[jid] count] &&
+                             (!named.count || !otherNames.count || overlap(named,otherNames)))) {
+                [matched addObject:other];
+            } else if (primary && (sameNumber || [label isEqual:otherLabel] || overlap(cards[jid],cards[other]) ||
+                       overlap(named,cards[other]) || overlap(cards[jid],otherNames) || overlap(named,otherNames))) {
+                [suggested addObject:other];
+            }
+        }
+        NSArray *links=[matched sortedArrayUsingSelector:@selector(compare:)];
+        if (primary) return @{@"matched":links,@"suggested":[suggested sortedArrayUsingSelector:@selector(compare:)]};
+        if (links.count) results[jid]=links;
+    }
+    return results.copy;
+}
+
+- (NSDictionary *)whatsAppMatchesForPhone:(NSString *)phone name:(NSString *)name
+                                savedName:(NSString *)savedName
+                                    chats:(NSDictionary<NSString *,NSDictionary *> *)chats {
+    // The empty string is never a valid WhatsApp address.
+    NSMutableDictionary *roster=chats.mutableCopy;
+    roster[@""]=@{@"phone":phone ?: @"", @"name":name ?: @"", @"savedName":savedName ?: @""};
+    return [self whatsAppLinksInRoster:roster primary:@""];
+}
+
+- (NSDictionary *)automaticWhatsAppLinks:(NSDictionary *)chats {
+    return [self whatsAppLinksInRoster:chats primary:nil];
 }
 
 - (NSDictionary *)matchPhone:(NSString *)phone name:(NSString *)whatsappName {

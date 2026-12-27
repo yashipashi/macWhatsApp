@@ -16,6 +16,7 @@
 @property (nonatomic, readonly) NSString *highlight;
 - (void)refreshLatest:(NSArray *)live;
 - (void)invalidateLatest;
+- (void)refreshVisibleAttachments:(NSArray<NSDictionary *> *)visible;
 - (void)jumpToMessage:(NSString *)message source:(NSString *)source time:(long long)time;
 @property (nonatomic, readonly) MWAppleHistory *apple;
 @property (nonatomic, readonly) long long first, last;

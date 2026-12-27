@@ -181,6 +181,7 @@ static void Fixture(NSURL *path) {
     [timeline setPage:album older:YES more:YES];
     NSArray *shown=[timeline interleave:@[] complete:YES];
     Check(shown.count==4 && [shown[0][@"appleUnavailable"] boolValue] && [Body(shown[0]) containsString:@"First"]);
+    Check([Body(shown[0]) containsString:@"File missing"] && [shown[0][@"appleCopyText"] isEqual:@"[Photo] First"]);
     Check(!shown[1][@"appleUnavailable"] && !shown[1][@"appleCopyText"] && [shown[1][@"content"][@"kind"] isEqual:@"image"]);
     Check([shown[1][@"content"][@"caption"] isEqual:@"שלום"] && [shown[1][@"content"][@"media"][@"height"] intValue]==64);
     Check([shown[2][@"content"][@"kind"] isEqual:@"location"] && [shown[2][@"content"][@"name"] isEqual:@"Park"]);

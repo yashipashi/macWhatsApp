@@ -115,8 +115,8 @@ static NSString *AttachmentLabel(NSString *mime,NSString *name) {
     return [NSString stringWithFormat:@"[Attachment · %@]",name];
 }
 
-static NSDictionary *Unavailable(NSString *label) {
-    return @{@"content":@{@"kind":@"text",@"text":[label stringByAppendingString:@" · Unavailable on this Mac"]},
+static NSDictionary *Unavailable(NSString *label, NSString *reason) {
+    return @{@"content":@{@"kind":@"text",@"text":[label stringByAppendingFormat:@" · %@",reason ?: @"Unavailable on this Mac"]},
              @"appleUnavailable":@YES,@"appleCopyText":label};
 }
 
@@ -154,7 +154,8 @@ static NSArray<NSDictionary *> *BodyParts(sqlite3_stmt *s, sqlite3_stmt *attachm
                 [items addObject:@{@"content":@{@"kind":@"skip"}}];
                 continue;
             }
-            NSDictionary *file=MWAppleAttachment(folder,filename,name,mime,uti);
+            NSString *reason=nil;
+            NSDictionary *file=MWAppleResolveAttachment(folder,filename,name,mime,uti,&reason);
             NSDictionary *content=file ? MWAppleLocation(nil,file) ?: file : nil;
             if ([content[@"kind"] isEqual:@"audio"] && sqlite3_column_int(s,13)) {
                 NSMutableDictionary *voice=content.mutableCopy;
@@ -164,7 +165,7 @@ static NSArray<NSDictionary *> *BodyParts(sqlite3_stmt *s, sqlite3_stmt *attachm
             if (section && [content[@"kind"] isEqual:@"location"]) content=file;
             if (content) [items addObject:@{@"content":content}];
             else {
-                NSMutableDictionary *missing=Unavailable(AttachmentLabel(mime,name)).mutableCopy;
+                NSMutableDictionary *missing=Unavailable(AttachmentLabel(mime,name),reason).mutableCopy;
                 if (section) {
                     NSString *suffix=(name.length ? name : filename).pathExtension.lowercaseString;
                     BOOL likelyMedia=media || [@[@"jpg",@"jpeg",@"png",@"gif",@"heic",@"heif",@"mov",@"mp4",
@@ -192,7 +193,7 @@ static NSArray<NSDictionary *> *BodyParts(sqlite3_stmt *s, sqlite3_stmt *attachm
             return @[@{@"content":@{@"kind":@"text",@"text":text.length ? text : @"[Message unavailable]"}}];
     }
     NSUInteger count=MIN(100,MAX(items.count,MAX(1,runs.count-1)));
-    while (items.count<count) [items addObject:Unavailable(@"[Attachment]")];
+    while (items.count<count) [items addObject:Unavailable(@"[Attachment]",nil)];
 
     // Pair each caption with its object replacement character. Some stores
     // omit the character, or put the caption before the first object.
@@ -301,6 +302,28 @@ static sqlite3_stmt *AttachmentQuery(sqlite3 *db) {
         sqlite3_finalize(s);
         return rc==SQLITE_DONE ? handles.array : nil;
     } error:error];
+}
+
+- (NSDictionary *)directRevisions:(NSError **)error {
+    return [self snapshot:^NSArray *(sqlite3 *db,NSString *direct,NSSet *columns) {
+        // More than one direct thread can carry the same handle, e.g. SMS
+        // and iMessage. Include empty threads and preserve their identity.
+        NSString *sql=[NSString stringWithFormat:@"WITH d AS (%@) "
+            "SELECT d.addr,d.cid,count(j.message_id),max(j.message_id) FROM d "
+            "LEFT JOIN chat_message_join j ON j.chat_id=d.cid GROUP BY d.cid,d.hid ORDER BY d.cid",direct];
+        sqlite3_stmt *s=Prepare(db,sql);
+        if (!s) return nil;
+        NSMutableDictionary *marks=[NSMutableDictionary dictionary];
+        int rc;
+        while ((rc=sqlite3_step(s))==SQLITE_ROW) {
+            NSString *handle=Text(s,0,1024);
+            if (!handle.length) continue;
+            if (!marks[handle]) marks[handle]=[NSMutableArray array];
+            [marks[handle] addObject:@[@(sqlite3_column_int64(s,1)),@(sqlite3_column_int64(s,2)),@(sqlite3_column_int64(s,3))]];
+        }
+        sqlite3_finalize(s);
+        return rc==SQLITE_DONE ? @[marks.copy] : nil;
+    } error:error].firstObject;
 }
 
 static sqlite3_stmt *Select(sqlite3 *db,NSString *sql,NSArray<NSString *> *handles) {

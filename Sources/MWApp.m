@@ -56,6 +56,7 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
         UNUserNotificationCenter.currentNotificationCenter.delegate=self;
         _locked=[Prefs boolForKey:@"LockApp"] || [Prefs stringForKey:@"LockVerifier"].length;
     }
+    if (!_demo) [self forgetSpotlight];
     NSArray *uids=_demo ? @[@"demo"] : [Prefs arrayForKey:@"AccountIDs"];
     for (NSString *uid in uids) if (_demo || ([uid isKindOfClass:NSString.class] && [[NSUUID alloc] initWithUUIDString:uid])) [self add:uid];
     if (!_accounts.count) {
@@ -149,6 +150,8 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
 - (void)activate:(MWAccount *)account {
     if (!account) return;
     if (_active!=account) {
+        if (_active) { [self resetSidebarLinks]; _spotPending=nil; [self forgetSpotlight]; }
+        [self resetChatSearch];
         [self resetYearHistory];
         [self resetMessagesSession];
         [self cancelPhoneImport];
@@ -159,7 +162,7 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
         [_muteExpiryTimer invalidate]; _muteExpiryTimer=nil; _mutedGroups=nil;
         [_sharedBrowser close];
         _store.unlocked=NO; _store.search=@""; _input.string=@""; [_window.undoManager removeAllActions]; _active=account; _store=account.store;
-        _shownChat=nil; _waitingForGIF=nil; _localSearch=nil; _search.stringValue=@""; _finding=NO; _olderPending=NO;
+        _shownChat=nil; _waitingForGIF=nil; _search.stringValue=@""; _olderPending=NO;
         _filter=@"All"; _notice.hidden=YES;
         [_advanced close]; _advanced=nil;
         [_preferences orderOut:nil]; _preferences=nil;
@@ -216,8 +219,8 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
     _appearanceButton=MWButton(@"circle.lefthalf.filled",@"Appearance",self,@selector(showAppearanceMenu:));
     _options=MWButton(@"line.3.horizontal.decrease",@"More options",self,@selector(options:));
     Add(_rail,@[_appearanceButton,_options]);
-    _search=[NSSearchField new]; _search.placeholderString=MWL(@"Search"); _search.delegate=self; _search.sendsSearchStringImmediately=YES;
-    [_search setAccessibilityLabel:MWL(@"Search chats and messages")];
+    _search=[NSSearchField new]; _search.placeholderString=MWL(@"Search chats"); _search.delegate=self; _search.sendsSearchStringImmediately=YES;
+    [_search setAccessibilityLabel:MWL(@"Search chats")];
     _search.controlSize=NSControlSizeLarge; _search.bezelStyle=NSTextFieldRoundedBezel; _search.font=[NSFont systemFontOfSize:13];
     _subtitle=MWLabel(@"",11,NSFontWeightMedium); _subtitle.textColor=NSColor.secondaryLabelColor;
     _table=[MWList new]; _table.style=NSTableViewStylePlain; _table.headerView=nil;
@@ -329,11 +332,12 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
     }
     Add(_field,@[_placeholder,_entry,_record,_send]);
     Add(_editor,@[_plus,_field,_emoji,_replyLabel,_cancel]);
-    Add(_conversation,@[_header,_transcript,_editor,_empty,_new]);
+    [self buildChatSearch];
+    Add(_conversation,@[_header,_transcript,_chatResults,_editor,_empty,_new]);
 }
 - (void)layout:(CGFloat)width height:(CGFloat)h {
     CGFloat side=MIN(348,MAX(286,round(width*.24)));
-    BOOL compact=_collapsed && _store.selection && !_finding && !_store.search.length;
+    BOOL compact=_collapsed && _store.selection && !_store.search.length;
     CGFloat offset=compact?0:side+1, w=width-offset;
     _sidebar.hidden=compact || !_cover.hidden;
     MWPlace(_sidebar,0,0,side,h); MWPlace(_conversation,offset,0,w,h);
@@ -342,8 +346,8 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
     MWPlace(_new,compact?171:7,4,37,37);
     MWPlace(_search,9,50,side-18,34);
     CGFloat start=89;
-    _heading.hidden=[_filter isEqual:@"All"] && !_finding;
-    _backToChats.hidden=![_filter isEqual:MWMutedGroupsFilter] || _finding;
+    _heading.hidden=[_filter isEqual:@"All"];
+    _backToChats.hidden=![_filter isEqual:MWMutedGroupsFilter];
     if (!_heading.hidden) {
         if (_backToChats.hidden) { MWPlace(_heading,16,start,side-28,22); start+=24; }
         else {
@@ -371,6 +375,8 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
     MWPlace(_headerName,9,4,cardWidth-18,18); MWPlace(_detail,9,21,cardWidth-18,15);
     MWPlace(_more,(w-cardWidth)/2,1,cardWidth,cardHeight+33);
     MWPlace(_video,w-44,4,37,37);
+    CGFloat searchWidth=MIN(282,floor(w/2)-86);
+    MWPlace(_chatSearch,w-51-searchWidth,5,searchWidth,28);
     // Measure at the final width, including TextKit's extra fragment for
     // a trailing Return. AppKit's automatic scroller can appear for a
     // one-point rounding difference even on an empty draft.
@@ -395,7 +401,12 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
         _entry.verticalScrollElasticity=overflow ? NSScrollElasticityAutomatic : NSScrollElasticityNone;
     }
     CGFloat extra=_replyLabel.hidden ? 0 : 30, eh=th+28+extra;
-    MWPlace(_editor,0,h-eh,w,eh); MWPlace(_transcript,0,headerHeight,w,h-eh-headerHeight);
+    MWPlace(_editor,0,h-eh,w,eh);
+    CGFloat body=h-eh-headerHeight;
+    CGFloat dock=!_chatResults.hidden && w>=800 ? MIN(350,floor(w*.38)) : 0;
+    CGFloat above=!_chatResults.hidden && !dock ? MIN(245,floor(body*.45)) : 0;
+    MWPlace(_transcript,0,headerHeight+above,w-dock,body-above);
+    if (!_chatResults.hidden) MWPlace(_chatResults,dock?w-dock:0,headerHeight,dock?:w,dock?body:above);
     CGFloat fieldHeight=th+8;
     MWPlace(_field,48,extra+9,fieldWidth,fieldHeight);
     _field.radius=MIN(20,fieldHeight/2);
@@ -537,8 +548,9 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
     BOOL hadTile=_mutedGroupPin!=nil;
     _mutedGroupPin=nil;
     BOOL collection=[_filter isEqual:MWMutedGroupsFilter];
-    BOOL split=(collection || [_filter isEqual:@"All"]) && !_finding && !_store.search.length && !_store.hits.count;
-    NSArray *chats=starred || _finding ? nil : [_store list:collection ? @"All" : _filter];
+    BOOL split=(collection || [_filter isEqual:@"All"]) && !_store.search.length;
+    NSArray *chats=starred ? nil : [_store list:collection ? @"All" : _filter];
+    if (chats) chats=[self sidebarChats:chats];
     if (split) {
         [_mutedGroups partition:chats];
         if (collection && !_mutedGroups.groups.count) {
@@ -552,8 +564,8 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
                 @"marked_unread":@(_mutedGroups.markedUnread)};
     }
     [self trackMuteExpiry:split ? _mutedGroups.nextExpiry : 0];
-    BOOL reused=chats && chats==_renderedChats && !_store.hits.count;
-    BOOL sameOrder=chats && _renderedChats && !_store.hits.count && chats.count==_rows.count;
+    BOOL reused=chats && chats==_renderedChats;
+    BOOL sameOrder=chats && _renderedChats && chats.count==_rows.count;
     if (!reused) for (MWRow *chat in chats) {
         MWRow *previous=sameOrder ? _rows[rows.count] : nil;
         if (previous && previous[@"chat"]==chat) [rows addObject:previous];
@@ -562,11 +574,11 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
             [rows addObject:@{@"chat":chat}];
         }
     }
-    for (MWRow *r in (starred ? _store.stars : _store.hits)) {
-        MWRow *m=starred?r[@"message"]:r;
+    if (starred) for (MWRow *r in _store.stars) {
+        MWRow *m=r[@"message"];
         if ([_store visible:m[@"chat"]]) [rows addObject:@{@"chat":_store.chats[m[@"chat"]],@"hit":m}];
     }
-    _renderedChats=_store.hits.count ? nil : chats;
+    _renderedChats=chats;
     if (!reused) {
         NSUInteger cursor=_table.searchCursor;
         if (cursor && (cursor>_rows.count || cursor>rows.count ||
@@ -574,7 +586,7 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
         _rows=rows;
     }
     NSUInteger pins=0;
-    if ([_filter isEqual:@"All"] && !_finding && !_store.search.length && !_store.hits.count)
+    if ([_filter isEqual:@"All"] && !_store.search.length)
         while (pins<chats.count && [chats[pins][@"pinned"] boolValue]) pins++;
     if (pins!=_pinnedCount || hadTile!=(_mutedGroupPin!=nil)) {
         sameOrder=NO;
@@ -591,15 +603,15 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
     if (_table.selectedRow>=0 && (selected<0 || selected>=_rows.count ||
         ![_rows[selected][@"chat"][@"id"] isEqual:_store.selection])) [_table deselectAll:nil];
     _refreshing=NO;
-    NSString *heading=_finding ? MWL(@"Find in chat") : [_filter isEqual:@"All"] ? MWL(@"Chats") : MWL(_filter);
+    NSString *heading=[_filter isEqual:@"All"] ? MWL(@"Chats") : MWL(_filter);
     if ([_filter hasPrefix:@"label:"]) for (MWRow *label in _store.labels)
         if ([_filter isEqual:[@"label:" stringByAppendingString:label[@"id"]]]) heading=label[@"name"];
     if (![_heading.stringValue isEqual:heading]) { _heading.stringValue=heading; _root.needsLayout=YES; }
     for (NSMenuItem *item in _chips)
-        item.state=[item.identifier isEqual:_filter] && !_finding ? NSControlStateValueOn:NSControlStateValueOff;
+        item.state=[item.identifier isEqual:_filter] ? NSControlStateValueOn:NSControlStateValueOff;
     _options.contentTintColor=[_filter isEqual:@"All"] ? NSColor.labelColor : MWAccent();
     NSString *status=_demo ? @"Offline demo" : _store.link[@"state"] ?: @"Starting";
-    NSString *count=(_finding || _store.search.length || starred)
+    NSString *count=(_store.search.length || starred)
         ? [NSString stringWithFormat:@"%lu %@",(unsigned long)_rows.count,MWL(@"results")]
         : MWLCount(@"{} chat",@"{} chats",_rows.count);
     if (_subtitle.hidden!=([_store.link[@"state"] isEqual:@"Connected"] || _demo)) _root.needsLayout=YES;
@@ -607,17 +619,19 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
 }
 - (void)render {
     [self applyLink]; [self updateBadge];
+    [self updateSpotlight];
     if (_window.attachedSheet) {
         MWAddressPicker *sheet=(id)_window.attachedSheet;
         if ([sheet isKindOfClass:MWAddressPicker.class] && sheet.canRemainOpen && !sheet.canRemainOpen())
             [_window endSheet:sheet returnCode:NSModalResponseCancel];
     }
     if (_sharedBrowser && (!_cover.hidden || !_store.selection)) [self sharedResults:nil];
-    if (!_cover.hidden) { [self resetYearHistory]; [self resetMessagesSession]; return; }
+    if (!_cover.hidden) { [self resetSidebarLinks]; [self resetChatSearch]; [self resetYearHistory]; [self resetMessagesSession]; return; }
     [self refreshList];
     NSString *jid=_store.selection;
     BOOL changed=![_shownChat isEqual:jid] && (_shownChat || jid);
     if (changed) {
+        [self resetChatSearch];
         [self dismissDetails];
         [self parkAttachments];
         _shownChat=jid; _root.needsLayout=YES;
@@ -645,6 +659,7 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
     [self composeLayout];
     _transcript.nameRevision=_store.nameRevision;
     NSArray *timeline=[self timelineWithHistory:[self combinedMessages:_store.messages]];
+    [self updateChatSearch];
     if (_sharedBrowser) [self sharedResults:nil];
     NSString *scope=[NSString stringWithFormat:@"%@/%@",_active.uid,jid];
     if (_active.pendingMessage) [_transcript showMessages:timeline chat:scope];
@@ -690,6 +705,7 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
         NSString *priorActivity=typing ? s.activity[chat] : nil;
         NSString *previousState=s.link[@"state"];
         [s apply:e];
+        if (a==_active && _spotSession) [self spotlightEvent:e];
         BOOL autoMedia=([t isEqual:@"Media"] || [t isEqual:@"Motion"] || [t isEqual:@"Link"] || [t isEqual:@"StorageStats"]) && [self mediaEvent:e account:a];
         // QR rotations and phone-code responses reuse Unlinked. Do not
         // close a user's sheet or discard a pairing error on every refresh.
@@ -711,7 +727,7 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
             [self clearCompositionForAccount:a];
             if (a==_active) {
                 [MWAvatar purgeCache];
-                [self dismissDetails]; _input.string=@""; _search.stringValue=@""; _shownChat=nil;
+                [self resetChatSearch]; [self dismissDetails]; _input.string=@""; _search.stringValue=@""; _shownChat=nil;
                 [_muteExpiryTimer invalidate]; _muteExpiryTimer=nil;
                 _mutedGroups=nil; _mutedGroupPin=nil;
                 _renderedChats=nil; _rows=@[]; _pinnedCount=0; [_pinnedGrid configure:@[] avatars:@{} selected:nil]; [_table reloadData];
@@ -855,8 +871,7 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
         if ([t isEqual:@"InviteJoined"] && chat) {
             if ([e[@"pending"] boolValue]) [self toast:MWL(@"Request sent to group admins")]; else a.pendingChat=chat;
         }
-        if ([t isEqual:@"ChatHits"] && _finding && [s.selection isEqual:chat] && [s.search isEqual:e[@"query"]])
-            [s apply:@{@"type":@"SearchHits",@"query":s.search,@"messages":e[@"messages"] ?: @[]}];
+        if (_chatScan) [self invalidateChatSearchForEvent:e];
         if ([t isEqual:@"ChatExportFinished"] && e[@"path"]) [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:e[@"path"]]]];
         if ([t isEqual:@"LinkPreview"]) [self receivePreview:e];
         if ([t isEqual:@"Gifs"] && [_waitingForGIF isEqual:s.selection]) [self showGIFs:e];
@@ -928,7 +943,7 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
     _active.pendingMessage=message;
     [self render];
     if (changed || _active.pendingMessage) [self send:@{@"type":@"LoadChat",@"chat":jid}];
-    if (!_finding) [_window makeFirstResponder:_input];
+    [_window makeFirstResponder:_input];
     [self read];
 }
 - (void)read {
@@ -962,8 +977,8 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
         [self saveDraft]; _store.unlocked=NO; [MWAvatar purgeCache]; [_active.activity resume];
     }
     _table.searchCursor=0;
-    _finding=NO; _filter=filter; _search.stringValue=@""; _search.placeholderString=MWL(@"Search");
-    _store.search=@""; [_searchTimer invalidate]; [self render]; [_table scrollPoint:NSZeroPoint];
+    _filter=filter; _search.stringValue=@"";
+    _store.search=@""; [self render]; [_table scrollPoint:NSZeroPoint];
     if ([filter isEqual:@"Starred"]) [self send:@{@"type":@"LoadStarred"}];
 }
 - (void)chip:(NSMenuItem *)sender { [self filter:sender.identifier]; }
@@ -999,27 +1014,24 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
 }
 - (void)find:(id)sender {
     if (_locked || !_cover.hidden) return;
-    _collapsed=NO; [self updateSidebar];
-    _table.searchCursor=0;
-    _finding=_store.selection && [sender tag]==1;
-    _search.placeholderString=_finding?MWL(@"Find in this conversation"):MWL(@"Search");
-    [_window makeFirstResponder:_search]; [_search selectText:nil];
+    NSSearchField *field=_search;
+    if ([sender tag]==1 && _store.selection) field=_chatSearch;
+    else { _collapsed=NO; [self updateSidebar]; _table.searchCursor=0; }
+    [_window makeFirstResponder:field]; [field selectText:nil];
 }
 - (void)controlTextDidChange:(NSNotification *)n {
-    if (n.object!=_search || _locked) return;
+    if (_locked || !_cover.hidden) return;
+    if (n.object==_chatSearch) { [self chatQueryChanged]; return; }
+    if (n.object!=_search) return;
     _table.searchCursor=0; [_table deselectAll:nil];
-    _store.search=_search.stringValue; [_searchTimer invalidate];
+    _store.search=_search.stringValue;
     if (!_store.search.length) { [self filter:_filter]; return; }
     [self refreshList];
-    _searchTimer=[NSTimer scheduledTimerWithTimeInterval:.22 repeats:NO block:^(NSTimer *timer){
-        NSString *q=self->_store.search; if (!q.length) return;
-        NSString *jid=self->_store.selection;
-        if (self->_finding && jid) [self send:@{@"type":@"SearchChatMessages",@"chat":jid,@"query":q}];
-        else [self send:@{@"type":@"SearchMessages",@"query":q}];
-    }];
 }
 - (BOOL)control:(NSControl *)control textView:(NSTextView *)editor doCommandBySelector:(SEL)selector {
-    if (control!=_search || _locked || editor.hasMarkedText || !_cover.hidden) return NO;
+    if (_locked || editor.hasMarkedText || !_cover.hidden) return NO;
+    if (control==_chatSearch) return [self chatSearchCommand:selector];
+    if (control!=_search) return NO;
     if (selector==@selector(cancelOperation:)) {
         [self filter:_filter];
         [_window makeFirstResponder:_store.selection ? (NSResponder *)_input : _table];
@@ -1053,9 +1065,10 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
 - (void)escape {
     _active.pendingContactRequest=nil;
     if (_locked) return;
-    if (_files.count) [self cancelComposer:nil];
+    if (_chatSearch.stringValue.length) [self resetChatSearch];
+    else if (_files.count) [self cancelComposer:nil];
     else if (_reply || _editing || _recorder) [self resetComposer];
-    else if (_store.search.length || ![_filter isEqual:@"All"] || _finding) [self filter:@"All"];
+    else if (_store.search.length || ![_filter isEqual:@"All"]) [self filter:@"All"];
     else { [self saveDraft]; _store.selection=nil; [self render]; }
 }
 - (void)cancelOperation:(id)sender { [self escape]; }
@@ -1072,6 +1085,7 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
 }
 - (void)windowWillClose:(NSNotification *)n {
     if (n.object!=_window) return;
+    [self resetChatSearch];
     [self cancelPhoneImport];
     _lockGeneration++;
     [self concealLockedChats];
@@ -1088,6 +1102,7 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
 - (void)applicationDidResignActive:(NSNotification *)n { for (MWAccount *a in _accounts) [a send:@{@"type":@"SetOnline",@"value":@NO}]; }
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)app hasVisibleWindows:(BOOL)has { [self showMain:nil]; return YES; }
 - (void)applicationWillTerminate:(NSNotification *)n {
+    [self stopSpotlight];
     [self cancelPhoneImport];
     [_idleTimer invalidate]; [_updateTimer invalidate];
     if (_inputMonitor) [NSEvent removeMonitor:_inputMonitor];

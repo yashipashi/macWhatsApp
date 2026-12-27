@@ -43,6 +43,8 @@ static NSDictionary *page(NSArray *all, long long at, BOOL older, NSString *curs
 - (NSDictionary *)bounds:(NSError **)error { return range(_messages); }
 - (NSDictionary *)pageAt:(int64_t)at older:(BOOL)older cursor:(NSDictionary *)cursor
                    limit:(NSUInteger)limit error:(NSError **)error {
+    if (cursor[@"appleRow"] && !cursor[@"id"])
+        return page(_messages,at,older,[NSString stringWithFormat:@"apple:%@",cursor[@"appleRow"]],limit);
     return page(_messages,at,older,cursor[@"id"],limit);
 }
 @end
@@ -184,6 +186,10 @@ static void checkMixedPages(void) {
     for (NSDictionary *m in apple) {
         NSMutableDictionary *copy=m.mutableCopy;
         copy[@"chat"]=mainNumber;
+        if ([copy[@"id"] isEqual:@"apple:40"]) {
+            copy[@"appleRow"]=@40; copy[@"appleDate"]=@(t);
+            copy[@"appleParts"]=@[@{@"content":copy[@"content"]},@{@"content":copy[@"content"],@"appleUnavailable":@YES}];
+        }
         [renamed addObject:copy];
     }
     reader.messages=renamed;
@@ -224,6 +230,20 @@ static void checkMixedPages(void) {
         assert([[h.rows valueForKey:@"id"] containsObject:@"apple:40"]);
         assert([[MWExpandTimeline(h.rows) valueForKey:@"id"] containsObject:mid]);
     }
+    NSDictionary *stale=nil;
+    for (NSDictionary *row in MWExpandTimeline(h.rows))
+        if ([row[@"id"] isEqual:@"apple:40:part:1"]) stale=row;
+    assert([stale[@"appleUnavailable"] boolValue]);
+    NSMutableDictionary *downloaded=[renamed[40] mutableCopy];
+    downloaded[@"appleParts"]=@[@{@"content":downloaded[@"content"]},@{@"content":@{@"kind":@"image"}}];
+    renamed[40]=downloaded;
+    NSArray *before=[h.rows valueForKey:@"id"];
+    [h refreshVisibleAttachments:@[stale]];
+    until(^BOOL{ return anchor==nil; });
+    assert(h.browsing && [before isEqual:[h.rows valueForKey:@"id"]]);
+    NSUInteger repaired=[[h.rows valueForKey:@"id"] indexOfObject:@"apple:40"];
+    assert([h.rows[repaired][@"appleParts"][1][@"content"][@"kind"] isEqual:@"image"]);
+    puts("PASS refreshed downloaded photo in a historical album without moving the view");
     NSArray *prior=h.rows;
     [h jumpToMessage:@"apple:40:part:2" source:mainNumber time:t];
     until(^BOOL{ return !h.busy; });

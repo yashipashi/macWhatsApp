@@ -11,6 +11,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// Original handle strings for eligible one-to-one conversations only.
 - (nullable NSArray<NSString *> *)directHandles:(NSError **)error;
 
+/// One lightweight read of direct thread activity, grouped by original handle.
+/// Does not read message bodies. Values are opaque and comparable by equality.
+- (nullable NSDictionary<NSString *, NSArray *> *)directRevisions:(NSError **)error;
+
 /// Returns up to limit rows, oldest first. Pass the previous page's first row
 /// to continue before its exact Messages date and ROWID, including ties.
 /// Supply the original handle strings returned by directHandles:.
