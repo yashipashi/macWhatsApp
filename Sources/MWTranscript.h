@@ -3,6 +3,11 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+/// Only for an explicit user request. Never route a message identifier to
+/// the system's default SMS handler or put a recipient or body in the URL.
+FOUNDATION_EXPORT NSURL * _Nullable MWMessagesURL(NSDictionary *message);
+FOUNDATION_EXPORT void MWOpenMessages(NSDictionary *message);
+
 /// A virtualized chronological transcript. Pass immutable snapshots in archive
 /// order. Identities are scoped to the selected chat, including the account.
 @interface MWTranscript : NSView

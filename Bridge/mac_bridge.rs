@@ -1176,6 +1176,7 @@ pub(crate) fn serialize_message(mut message: Message, search: bool) -> Value {
             .unwrap_or("attachment");
         let caption = dto["content"]["caption"].as_str().unwrap_or("");
         dto["content"] = json!({"kind":"text","text":format!("[{label} unavailable in backup] {caption}").trim_end()});
+        dto["backupMissing"] = json!(true);
     }
     if let Some(jpeg) = poster {
         dto["poster"] = Value::String(STANDARD.encode(jpeg));

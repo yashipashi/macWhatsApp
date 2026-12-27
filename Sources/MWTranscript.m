@@ -200,13 +200,32 @@ static NSURL *MWMapsURL(NSDictionary *content) {
     return url;
 }
 
-static void MWOpenMessages(void) {
-    NSURL *app=[NSURL fileURLWithPath:@"/System/Applications/Messages.app" isDirectory:YES];
-    [NSWorkspace.sharedWorkspace openApplicationAtURL:app configuration:NSWorkspaceOpenConfiguration.configuration
-                                  completionHandler:nil];
+NSURL *MWMessagesURL(NSDictionary *message) {
+    NSString *guid=message[@"appleGUID"];
+    if (![message[@"apple"] boolValue] || ![guid isKindOfClass:NSString.class] || guid.length!=36) return nil;
+    NSUUID *uuid=[[NSUUID alloc] initWithUUIDString:guid];
+    if (!uuid || [guid caseInsensitiveCompare:uuid.UUIDString]!=NSOrderedSame) return nil;
+    return [NSURL URLWithString:[@"sms://open?message-guid=" stringByAppendingString:guid]];
 }
 
-static void MWAttachmentUnavailable(NSWindow *window) {
+void MWOpenMessages(NSDictionary *message) {
+    if (![message[@"apple"] boolValue]) return;
+    NSURL *app=[NSURL fileURLWithPath:@"/System/Applications/Messages.app" isDirectory:YES];
+    NSURL *url=MWMessagesURL(message);
+    NSWorkspace *workspace=NSWorkspace.sharedWorkspace;
+    void (^activate)(void)=^{
+        [workspace openApplicationAtURL:app configuration:NSWorkspaceOpenConfiguration.configuration completionHandler:nil];
+    };
+    // The Messages jump link is best effort. Only Messages can request
+    // its own cloud attachments. Older stores can lack a message UUID.
+    if (!url) { activate(); return; }
+    [workspace openURLs:@[url] withApplicationAtURL:app configuration:NSWorkspaceOpenConfiguration.configuration
+        completionHandler:^(NSRunningApplication *opened, NSError *error) {
+            if (!opened || error) dispatch_async(dispatch_get_main_queue(),activate);
+        }];
+}
+
+static void MWAttachmentUnavailable(NSWindow *window, NSDictionary *message) {
     if (!window || window.attachedSheet) return;
     NSAlert *alert=[NSAlert new];
     alert.messageText=MWL(@"Attachment unavailable");
@@ -214,7 +233,7 @@ static void MWAttachmentUnavailable(NSWindow *window) {
     [alert addButtonWithTitle:MWL(@"OK")];
     [alert addButtonWithTitle:MWL(@"Open Messages")];
     [alert beginSheetModalForWindow:window completionHandler:^(NSModalResponse answer) {
-        if (answer==NSAlertSecondButtonReturn) MWOpenMessages();
+        if (answer==NSAlertSecondButtonReturn) MWOpenMessages(message);
     }];
 }
 
@@ -265,10 +284,13 @@ static void MWAttachmentUnavailable(NSWindow *window) {
             if (MWMapsURL(c)) {
                 _extraAction=@"openMaps";
                 _extraTitle=MWL(@"Open in Maps");
-            } else if ([_message[@"appleUnavailable"] boolValue]) {
+            } else if ([_message[@"appleUnavailable"] boolValue] || [media[@"applePreview"] boolValue]) {
                 _extraAction=@"openMessages";
-                _extraTitle=MWL(@"Open Messages");
+                _extraTitle=MWMessagesURL(_message) ? MWL(@"Open in Messages") : MWL(@"Open Messages");
             }
+        } else if ([_message[@"backupMissing"] boolValue]) {
+            _extraAction=@"checkBackup";
+            _extraTitle=MWL(@"Check for Attachment");
         } else if (_message[@"linkedChat"]) {
             // Extra actions may send a command to the selected contact.
             _extraAction=nil;
@@ -285,6 +307,10 @@ static void MWAttachmentUnavailable(NSWindow *window) {
         _annotation=[[NSString stringWithFormat:@"%@%@%@", [_message[@"pinned"] boolValue] ? @"📌 " : @"",
             [_message[@"starred"] boolValue] ? @"★  " : @"", [_message[@"edited"] boolValue] ? MWL(@"Edited") : @""]
             stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+        if ([media[@"applePreview"] boolValue]) {
+            NSString *label=[media[@"appleVideoPoster"] boolValue] ? MWL(@"Video still") : MWL(@"Preview only");
+            _annotation=_annotation.length ? [_annotation stringByAppendingFormat:@" · %@",label] : label;
+        }
         _footer=MWTimestamp(when);
         if (_own && MWHasDeliveryGlyph(status)) {
             _receipt=status;
@@ -431,6 +457,7 @@ static NSString *MWPreviewPath(NSDictionary *message) {
     if (!path.isAbsolutePath || [message[@"view_once"] boolValue] || [c[@"view_once"] boolValue]) return nil;
     if ([message[@"apple"] boolValue]) {
         if (!c[@"media"][@"appleRoot"] || !c[@"media"][@"appleFile"]) return nil;
+        if ([c[@"media"][@"applePreview"] boolValue] && ![kind isEqual:@"image"]) return nil;
         if ([kind isEqual:@"audio"]) return path;
     }
     if ([kind isEqual:@"video"] || [kind isEqual:@"image"] || [kind isEqual:@"document"]) return path;
@@ -956,7 +983,8 @@ static NSMenuItem *MWMenuAction(NSMenu *menu, NSString *title, NSString *symbol,
     } else MWMenuAction(menu, MWL(@"Copy"), @"doc.on.doc", @"copy", nil, self);
     if (m[@"linkedChat"] || [m[@"apple"] boolValue]) {
         if (MWPreviewPath(m)) MWMenuAction(menu, MWL(@"Quick Look"), @"eye", @"quickLook", nil, self);
-        if (!m[@"linkedChat"] && _entry.extraAction) MWMenuAction(menu, _entry.extraTitle, nil, _entry.extraAction, nil, self);
+        if (_entry.extraAction && (!m[@"linkedChat"] || [_entry.extraAction isEqual:@"checkBackup"]))
+            MWMenuAction(menu, _entry.extraTitle, nil, _entry.extraAction, nil, self);
         return menu;
     }
     if (c[@"media"]) {
@@ -1022,7 +1050,7 @@ static NSMenuItem *MWMenuAction(NSMenu *menu, NSString *title, NSString *symbol,
     if ([_entry.message[@"apple"] boolValue]) {
         NSURL *url=MWMapsURL(_entry.message[@"content"]);
         if (url && [_entry.extraAction isEqual:@"openMaps"]) [NSWorkspace.sharedWorkspace openURL:url];
-        else if ([_entry.extraAction isEqual:@"openMessages"]) MWOpenMessages();
+        else if ([_entry.extraAction isEqual:@"openMessages"]) MWOpenMessages(_entry.message);
         return;
     }
     [_owner notify:_entry.extraAction message:_entry.message value:nil];
@@ -1070,7 +1098,7 @@ static NSMenuItem *MWMenuAction(NSMenu *menu, NSString *title, NSString *symbol,
     NSString *path=c[@"media"][@"path"];
     if (!path.isAbsolutePath || ![c[@"kind"] isEqual:@"video"] || !_poster) return;
     if ([_entry.message[@"apple"] boolValue] && !MWAppleAttachmentIsCurrent(c)) {
-        MWAttachmentUnavailable(self.window);
+        MWAttachmentUnavailable(self.window,_entry.message);
         return;
     }
     if (_movie) { [_movie.player play]; return; }
@@ -1199,10 +1227,13 @@ static NSMenuItem *MWMenuAction(NSMenu *menu, NSString *title, NSString *symbol,
         picture.animates = !NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
         picture.owner = _owner;
         picture.previewMessage=MWPreviewPath(_entry.message) ? _entry.message : nil;
-        picture.path = path;
+        BOOL preview=[c[@"media"][@"applePreview"] boolValue];
+        picture.path=preview ? nil : path;
         _poster=picture;
-        picture.toolTip = MWL(@"Click for a larger preview");
-        [picture setAccessibilityLabel:[kind capitalizedString]];
+        BOOL still=preview && [c[@"media"][@"appleVideoPoster"] boolValue];
+        picture.toolTip=still ? MWL(@"Original video unavailable on this Mac. Click to enlarge the still.") :
+            preview ? MWL(@"Full-size photo unavailable on this Mac. Click to enlarge the preview.") : MWL(@"Click for a larger preview");
+        picture.accessibilityLabel=still ? MWL(@"Video still") : preview ? MWL(@"Photo preview") : [kind capitalizedString];
         picture.hidden=NO;
         _hasPlaybackOverlay=!apple && MWAnimatedAttach(picture,path,NO);
         if (!_hasPlaybackOverlay) [_owner.thumbnails load:_entry.message into:picture];
@@ -2118,6 +2149,14 @@ static BOOL MWGrouped(NSDictionary *message, NSDictionary *previous, NSCalendar 
     }
     // An edit, deletion or cache eviction can invalidate a preview even
     // while the chat stays open. Receipt changes alone leave it in place.
+    if ([_viewer isKindOfClass:MWPhotoPreviewPanel.class]) {
+        NSDictionary *message=((MWPhotoPreviewPanel *)_viewer).message;
+        NSNumber *row=message ? _indices[message[@"id"]] : nil;
+        if (!row || ![message[@"content"] isEqual:_entries[row.unsignedIntegerValue].message[@"content"]]) {
+            [_viewer close];
+            _viewer=nil;
+        }
+    }
     for (MWPreviewItem *item in _previewItems) {
         NSNumber *row=_indices[item.messageID];
         NSDictionary *current=row ? _entries[row.unsignedIntegerValue].message : nil;
@@ -2166,7 +2205,8 @@ static BOOL MWGrouped(NSDictionary *message, NSDictionary *previous, NSCalendar 
     [self scheduleWarmup];
 }
 - (void)notify:(NSString *)action message:(NSDictionary *)message value:(id)value {
-    if (message[@"linkedChat"] || ([message[@"apple"] boolValue] && ![action isEqual:@"nearTop"])) return;
+    if (message[@"linkedChat"] && !([action isEqual:@"checkBackup"] && [message[@"backupMissing"] boolValue])) return;
+    if ([message[@"apple"] boolValue] && ![action isEqual:@"nearTop"]) return;
     if (_action) _action(action, message, value);
 }
 - (NSArray<NSDictionary *> *)visibleMessages {
@@ -2466,23 +2506,49 @@ static BOOL MWGrouped(NSDictionary *message, NSDictionary *previous, NSCalendar 
 - (void)copy:(id)sender { MWCopyText(self.textForSelection); }
 #pragma mark - Native attachment preview
 
-- (NSArray<MWPreviewItem *> *)previewItemsForRow:(NSUInteger)target {
-    if (target>=_entries.count || !MWPreviewPath(_entries[target].message)) return @[];
+// Shared eligibility keeps the same ordering across the native file gallery
+// and the in-memory panel. Only an explicit selection can mix in documents.
+- (NSString *)galleryPathForRow:(NSUInteger)row target:(NSUInteger)target selection:(NSIndexSet *)selection {
+    if (selection && ![selection containsIndex:row]) return nil;
+    NSDictionary *message=_entries[row].message, *start=_entries[target].message;
+    if (![message[@"chat"] isEqual:start[@"chat"]]) return nil;
+    if (!selection && row!=target) {
+        NSString *kind=message[@"content"][@"kind"], *targetKind=start[@"content"][@"kind"];
+        if ([kind isEqual:@"document"] || [kind isEqual:@"audio"] ||
+            [targetKind isEqual:@"document"] || [targetKind isEqual:@"audio"]) return nil;
+    }
+    return MWPreviewPath(message);
+}
+
+// A native panel only knows about original URLs. Intercept an arrow when it
+// crosses into a cached preview, or when returning from one to a local file.
+- (BOOL)stepAcrossPreview:(NSString *)messageID direction:(NSInteger)direction {
+    NSNumber *row=_indices[messageID];
+    if (!row || !direction) return NO;
+    BOOL preview=[_entries[row.unsignedIntegerValue].message[@"content"][@"media"][@"applePreview"] boolValue];
     NSIndexSet *selection=_table.selectedRowIndexes;
-    BOOL multiple=selection.count>1 && [selection containsIndex:target];
+    if (selection.count<2 || ![selection containsIndex:row.unsignedIntegerValue]) selection=nil;
+    for (NSInteger i=row.integerValue+direction;i>=0 && i<(NSInteger)_entries.count;i+=direction) {
+        if (![self galleryPathForRow:i target:row.unsignedIntegerValue selection:selection]) continue;
+        NSDictionary *next=_entries[i].message;
+        if (!preview && ![next[@"content"][@"media"][@"applePreview"] boolValue]) return NO;
+        if ([next[@"apple"] boolValue] && !MWAppleAttachmentIsCurrent(next[@"content"])) continue;
+        [self quickLookMessage:next];
+        return YES;
+    }
+    return preview;
+}
+
+- (NSArray<MWPreviewItem *> *)previewItemsForRow:(NSUInteger)target {
+    if (target>=_entries.count || !MWPreviewPath(_entries[target].message) ||
+        [_entries[target].message[@"content"][@"media"][@"applePreview"] boolValue]) return @[];
+    NSIndexSet *selection=_table.selectedRowIndexes;
+    if (selection.count<2 || ![selection containsIndex:target]) selection=nil;
     NSMutableArray *items=[NSMutableArray array];
     for (NSUInteger i=0;i<_entries.count;i++) {
-        if (multiple && ![selection containsIndex:i]) continue;
         NSDictionary *message=_entries[i].message, *content=message[@"content"];
-        NSString *path=MWPreviewPath(message);
-        if (!path || ![message[@"chat"] isEqual:_entries[target].message[@"chat"]]) continue;
-        // Photos and clips form the chat's media gallery. Files and audio are
-        // previewed individually unless the user selected a set of files.
-        if (!multiple && i!=target) {
-            NSString *targetKind=_entries[target].message[@"content"][@"kind"];
-            if ([content[@"kind"] isEqual:@"document"] || [content[@"kind"] isEqual:@"audio"] ||
-                [targetKind isEqual:@"document"] || [targetKind isEqual:@"audio"]) continue;
-        }
+        NSString *path=[self galleryPathForRow:i target:target selection:selection];
+        if (!path || [content[@"media"][@"applePreview"] boolValue]) continue;
         MWPreviewItem *item=[MWPreviewItem new];
         item.messageID=message[@"id"];
         if ([message[@"apple"] boolValue]) item.appleContent=content;
@@ -2499,7 +2565,20 @@ static BOOL MWGrouped(NSDictionary *message, NSDictionary *previous, NSCalendar 
     NSString *path=MWPreviewPath(current);
     if (![current[@"chat"] isEqual:message[@"chat"]] || ![path isEqual:MWPreviewPath(message)]) return;
     if ([current[@"apple"] boolValue] && !MWAppleAttachmentIsCurrent(current[@"content"])) {
-        MWAttachmentUnavailable(self.window);
+        MWAttachmentUnavailable(self.window,current);
+        return;
+    }
+    if ([current[@"content"][@"media"][@"applePreview"] boolValue]) {
+        [self stopPlayback];
+        if (![self.window makeFirstResponder:_table]) return;
+        if (![_table isRowSelected:row.integerValue])
+            [_table selectRowIndexes:[NSIndexSet indexSetWithIndex:row.unsignedIntegerValue] byExtendingSelection:NO];
+        MWPhotoPreviewPanel *panel=[[MWPhotoPreviewPanel alloc] initWithMessage:current loader:_thumbnails screen:self.window.screen];
+        __weak typeof(self) weak=self;
+        NSString *mid=current[@"id"];
+        panel.step=^(NSInteger direction){ [weak stepAcrossPreview:mid direction:direction]; };
+        _viewer=panel;
+        [_viewer makeKeyAndOrderFront:nil];
         return;
     }
     NSNumber *regular=nil;
@@ -2579,8 +2658,12 @@ static BOOL MWGrouped(NSDictionary *message, NSDictionary *previous, NSCalendar 
         if (!event.isARepeat) [self closeQuickLook];
         return YES;
     }
-    if ((event.keyCode==123 || event.keyCode==124) && _previewItems.count>1) {
-        NSInteger next=panel.currentPreviewItemIndex+(event.keyCode==123?-1:1);
+    if (event.keyCode==123 || event.keyCode==124) {
+        NSInteger index=panel.currentPreviewItemIndex, direction=event.keyCode==123 ? -1 : 1;
+        if (index>=0 && (NSUInteger)index<_previewItems.count &&
+            [self stepAcrossPreview:_previewItems[index].messageID direction:direction]) return YES;
+        if (_previewItems.count<2) return NO;
+        NSInteger next=index+direction;
         if (next>=0 && (NSUInteger)next<_previewItems.count) panel.currentPreviewItemIndex=next;
         return YES;
     }
@@ -2685,7 +2768,7 @@ static BOOL MWGrouped(NSDictionary *message, NSDictionary *previous, NSCalendar 
     if ([_audioMessage isEqual:mid] && _audio) {
         if (apple && !_audio.playing && !MWAppleAttachmentIsCurrent(apple)) {
             [self stopPlayback];
-            MWAttachmentUnavailable(self.window);
+            MWAttachmentUnavailable(self.window,entry.message);
             return;
         }
         if (_audio.playing) [_audio pause]; else [_audio play];
@@ -2708,7 +2791,7 @@ static BOOL MWGrouped(NSDictionary *message, NSDictionary *previous, NSCalendar 
             if (![owner.chatID isEqual:chat] || ![owner.audioMessage isEqual:mid] || owner.appleAudio!=apple) return;
             if (stale) {
                 [owner stopPlayback];
-                MWAttachmentUnavailable(owner.window);
+                MWAttachmentUnavailable(owner.window,entry.message);
                 return;
             }
             if (apple || [entry.message[@"content"][@"voice_note"] boolValue]) player.rate = owner.voiceSpeed;

@@ -1,4 +1,5 @@
 #import "MWAppleAttachment.h"
+#import "ApplePreviewFixture.h"
 #import <unistd.h>
 #import <AudioToolbox/AudioToolbox.h>
 #import <AVFoundation/AVFoundation.h>
@@ -6,16 +7,90 @@
 #import <sys/stat.h>
 #import <assert.h>
 
-static NSData *jpeg(NSInteger width, NSInteger height) {
+static NSData *encodedImage(NSInteger width, NSInteger height, CFStringRef type) {
     CGColorSpaceRef space=CGColorSpaceCreateDeviceRGB();
     CGContextRef ctx=CGBitmapContextCreate(NULL,width,height,8,0,space,(CGBitmapInfo)kCGImageAlphaNoneSkipLast);
     CGImageRef image=CGBitmapContextCreateImage(ctx);
     NSMutableData *data=[NSMutableData data];
-    CGImageDestinationRef dest=CGImageDestinationCreateWithData((__bridge CFMutableDataRef)data,CFSTR("public.jpeg"),1,NULL);
+    CGImageDestinationRef dest=CGImageDestinationCreateWithData((__bridge CFMutableDataRef)data,type,1,NULL);
     CGImageDestinationAddImage(dest,image,NULL);
     assert(CGImageDestinationFinalize(dest));
     CFRelease(dest); CGImageRelease(image); CGContextRelease(ctx); CGColorSpaceRelease(space);
     return data;
+}
+
+static NSData *jpeg(NSInteger width, NSInteger height) {
+    return encodedImage(width,height,CFSTR("public.jpeg"));
+}
+
+static void testNumberedPhoto(NSURL *dir) {
+    NSFileManager *fm=NSFileManager.defaultManager;
+    NSString *uuid=NSUUID.UUID.UUIDString;
+    NSString *identifier=[@"at_12_" stringByAppendingString:uuid];
+    NSString *folder=[@"Attachments/af/00" stringByAppendingPathComponent:identifier];
+    NSString *raw=[folder stringByAppendingPathComponent:@"image.old.JPG"];
+    NSURL *original=[dir URLByAppendingPathComponent:raw];
+    NSURL *caches=[dir URLByAppendingPathComponent:@"Caches/Previews"];
+    NSURL *search=[caches URLByAppendingPathComponent:@"Search"];
+    NSURL *mirror=[caches URLByAppendingPathComponent:folder];
+    for (NSURL *url in @[original.URLByDeletingLastPathComponent,mirror,search])
+        assert([fm createDirectoryAtURL:url withIntermediateDirectories:YES attributes:nil error:NULL]);
+    NSURL *png=[search URLByAppendingPathComponent:[NSString stringWithFormat:@"Photos-%@.png",identifier]];
+    NSURL *preflight=[mirror URLByAppendingPathComponent:@"image.old-preflight.ktx"];
+    NSURL *preview=[mirror URLByAppendingPathComponent:@"image.old-preview.ktx"];
+    NSData *tiny=encodedImage(48,32,CFSTR("public.png"));
+    assert([jpeg(6,4) writeToURL:png atomically:YES]);
+    assert(!MWAppleAttachment(dir,raw,nil,nil,nil));
+    assert([encodedImage(4097,4,CFSTR("public.png")) writeToURL:png atomically:YES]);
+    assert(!MWAppleAttachment(dir,raw,nil,nil,nil));
+    assert([tiny writeToURL:png atomically:YES]);
+    assert(!MWAppleAttachment(dir,raw,nil,@"application/pdf",nil));
+    assert(!MWAppleAttachment(dir,[raw stringByReplacingOccurrencesOfString:@"at_12_" withString:@"at_1_"],nil,nil,nil));
+    assert(!MWAppleAttachment(dir,[raw stringByReplacingOccurrencesOfString:@"af/00" withString:@"af/zz"],nil,nil,nil));
+    assert(!MWAppleAttachment(dir,[raw stringByReplacingOccurrencesOfString:uuid withString:NSUUID.UUID.UUIDString],nil,nil,nil));
+    for (NSString *invalid in @[@"at__",@"at_+2_",@"at_1_2_",@"at_١٢_",@"at_0_0",@"at_1_{"]) {
+        NSString *bad=[invalid stringByAppendingString:uuid];
+        NSURL *wrong=[search URLByAppendingPathComponent:[NSString stringWithFormat:@"Photos-%@.png",bad]];
+        assert([tiny writeToURL:wrong atomically:YES]);
+        assert(!MWAppleAttachment(dir,[raw stringByReplacingOccurrencesOfString:identifier withString:bad],nil,nil,nil));
+    }
+    NSURL *alias=[search URLByAppendingPathComponent:@"other.png"];
+    assert([fm linkItemAtURL:png toURL:alias error:NULL]);
+    assert(!MWAppleAttachment(dir,raw,nil,nil,nil));
+    assert([fm removeItemAtURL:png error:NULL]);
+    assert([fm createSymbolicLinkAtURL:png withDestinationURL:alias error:NULL]);
+    assert(!MWAppleAttachment(dir,raw,nil,nil,nil));
+    assert([fm removeItemAtURL:png error:NULL]);
+    assert([fm moveItemAtURL:alias toURL:png error:NULL]);
+    assert([tiny writeToURL:preflight atomically:YES]); // a PNG mislabeled as a texture
+    NSDictionary *photo=MWAppleAttachment(dir,raw,nil,nil,nil);
+    assert([photo[@"media"][@"applePreview"] boolValue] && [photo[@"media"][@"path"] hasSuffix:png.lastPathComponent]);
+    assert(!photo[@"media"][@"size"] && !MWAppleAttachmentPrefix(photo,8192));
+    CGImageRef image=MWApplePreviewCreateImage(photo,512);
+    assert(image && CGImageGetWidth(image)==48 && CGImageGetHeight(image)==32);
+    CGImageRelease(image);
+    NSDictionary *row=@{@"apple":@YES,@"content":photo};
+    assert(!MWAppleAttachmentNeedsRefresh(row));
+    NSData *texture=MWTestPhotoPreview();
+    assert([texture writeToURL:preflight atomically:YES]);
+    assert(MWAppleAttachmentNeedsRefresh(row));
+    photo=MWAppleAttachment(dir,raw,nil,nil,nil);
+    assert([photo[@"media"][@"path"] hasSuffix:@"-preflight.ktx"]);
+    row=@{@"apple":@YES,@"content":photo};
+    assert(!MWAppleAttachmentNeedsRefresh(row));
+    assert([texture writeToURL:preview atomically:YES]);
+    assert(MWAppleAttachmentNeedsRefresh(row));
+    assert([@"partial" writeToURL:original atomically:YES encoding:NSUTF8StringEncoding error:NULL]);
+    NSString *reason=nil;
+    photo=MWAppleResolveAttachment(dir,raw,nil,nil,nil,&reason);
+    assert(!reason && [photo[@"media"][@"path"] hasSuffix:@"-preview.ktx"]);
+    row=@{@"apple":@YES,@"content":photo};
+    assert(!MWAppleAttachmentNeedsRefresh(row));
+    assert([jpeg(240,320) writeToURL:original atomically:YES]);
+    assert(MWAppleAttachmentNeedsRefresh(row));
+    photo=MWAppleAttachment(dir,raw,nil,nil,nil);
+    assert(!photo[@"media"][@"applePreview"] && [photo[@"media"][@"width"] intValue]==240);
+    puts("PASS numbered Messages photo, verified search PNG, preflight, preview, partial and restored originals");
 }
 
 // Self-contained fixtures avoid relying on hardware encoders in test sessions.
@@ -39,6 +114,74 @@ static void testHEIC(NSURL *dir, NSURL *base) {
         assert([content[@"media"][@"width"] integerValue]==192 && [content[@"media"][@"height"] integerValue]==128);
     }
     puts("PASS iPhone HEIC and HEIF extensions, encoded image and dimensions");
+}
+
+static void testCachedPhoto(NSURL *dir) {
+    NSFileManager *fm=NSFileManager.defaultManager;
+    NSString *relative=[@"00/fa" stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    NSURL *folder=[[dir URLByAppendingPathComponent:@"Attachments"] URLByAppendingPathComponent:relative];
+    NSURL *cache=[dir URLByAppendingPathComponent:@"Caches/Previews/Attachments"];
+    NSURL *previews=[cache URLByAppendingPathComponent:relative];
+    assert([fm createDirectoryAtURL:folder withIntermediateDirectories:YES attributes:nil error:NULL]);
+    assert([fm createDirectoryAtURL:previews withIntermediateDirectories:YES attributes:nil error:NULL]);
+    NSURL *file=[folder URLByAppendingPathComponent:@"sample.jpg"];
+    NSURL *preview=[previews URLByAppendingPathComponent:@"sample-preview.ktx"];
+    NSURL *preflight=[previews URLByAppendingPathComponent:@"sample-preflight.ktx"];
+    NSData *texture=MWTestPhotoPreview();
+    NSString *raw=[@"~/Library/Messages/Attachments" stringByAppendingPathComponent:[relative stringByAppendingPathComponent:@"sample.jpg"]];
+    NSString *reason=nil;
+    assert([texture writeToURL:preflight atomically:YES]);
+    // A renamed JPEG is not an Apple texture. Ignore it and try preflight.
+    assert([jpeg(6,4) writeToURL:preview atomically:YES]);
+    NSDictionary *first=MWAppleResolveAttachment(dir,raw,nil,@"image/jpeg",nil,&reason);
+    assert(!reason && [first[@"media"][@"path"] hasSuffix:@"-preflight.ktx"]);
+    assert([texture writeToURL:preview atomically:YES]);
+    NSDictionary *photo=MWAppleAttachment(dir,raw,nil,@"image/jpeg",nil);
+    assert([photo[@"media"][@"path"] hasSuffix:@"-preview.ktx"]);
+    assert([photo[@"kind"] isEqual:@"image"] && [photo[@"file_name"] isEqual:@"sample.jpg"]);
+    assert([photo[@"media"][@"applePreview"] boolValue] && !photo[@"media"][@"size"]);
+    assert([photo[@"media"][@"width"] intValue]==120 && [photo[@"media"][@"height"] intValue]==160);
+    assert(MWAppleAttachmentIsCurrent(photo) && !MWAppleAttachmentPrefix(photo,8*1024*1024));
+    NSDictionary *row=@{@"apple":@YES,@"content":photo};
+    assert(!MWAppleAttachmentNeedsRefresh(row));
+    CGImageRef image=MWApplePreviewCreateImage(photo,80);
+    assert(image && CGImageGetWidth(image)==60 && CGImageGetHeight(image)==80);
+    CGImageRelease(image);
+    assert(!MWAppleAttachment(dir,preview.path,nil,@"image/jpeg",nil));
+    assert(!MWAppleAttachment(dir,raw,nil,@"video/mp4",nil));
+    assert(!MWAppleAttachment(dir,[raw stringByReplacingOccurrencesOfString:@"sample" withString:@"other"],nil,@"image/jpeg",nil));
+    assert(!MWAppleAttachment(dir,[raw stringByReplacingOccurrencesOfString:relative.lastPathComponent
+        withString:NSUUID.UUID.UUIDString],nil,@"image/jpeg",nil));
+    NSMutableDictionary *forged=[photo[@"media"] mutableCopy];
+    forged[@"appleOriginal"]=@"00/fa/other/sample.jpg";
+    assert(!MWApplePreviewCreateImage(@{@"media":forged},100));
+    assert([fm createSymbolicLinkAtURL:file withDestinationURL:preflight error:NULL]);
+    assert(!MWAppleAttachment(dir,raw,nil,@"image/jpeg",nil));
+    assert([fm removeItemAtURL:file error:NULL]);
+    assert([jpeg(96,130) writeToURL:file atomically:YES]);
+    assert(MWAppleAttachmentNeedsRefresh(row));
+    NSDictionary *original=MWAppleAttachment(dir,raw,nil,@"image/jpeg",nil);
+    assert(!original[@"media"][@"applePreview"] && [original[@"media"][@"width"] intValue]==96);
+    assert(!MWApplePreviewCreateImage(original,48));
+    assert([fm removeItemAtURL:file error:NULL]);
+    assert([fm removeItemAtURL:preflight error:NULL]);
+    assert([texture writeToURL:preview atomically:YES]);
+    assert(!MWAppleAttachmentIsCurrent(photo) && !MWApplePreviewCreateImage(photo,120));
+    assert(MWAppleAttachmentNeedsRefresh(row));
+    NSURL *other=[dir URLByAppendingPathComponent:@"unrelated.ktx"];
+    assert([fm moveItemAtURL:preview toURL:other error:NULL]);
+    assert([fm createSymbolicLinkAtURL:preview withDestinationURL:other error:NULL]);
+    assert(!MWAppleAttachment(dir,raw,nil,@"image/jpeg",nil));
+    assert([fm removeItemAtURL:preview error:NULL]);
+    assert([fm linkItemAtURL:other toURL:preview error:NULL]);
+    assert(!MWAppleAttachment(dir,raw,nil,@"image/jpeg",nil));
+    assert([fm removeItemAtURL:preview error:NULL]);
+    assert([fm moveItemAtURL:other toURL:preview error:NULL]);
+    NSURL *parent=[dir URLByAppendingPathComponent:@"Caches"], *moved=[dir URLByAppendingPathComponent:@"moved"];
+    assert([fm moveItemAtURL:parent toURL:moved error:NULL]);
+    assert([fm createSymbolicLinkAtURL:parent withDestinationURL:moved error:NULL]);
+    assert(!MWAppleAttachment(dir,raw,nil,@"image/jpeg",nil));
+    puts("PASS verified Messages photo preview, preflight fallback, late original, stale cache, symlink and hard link rejection");
 }
 
 static void caf(NSURL *url) {
@@ -181,6 +324,8 @@ int main(void) {
         NSDictionary *audio=MWAppleAttachment(dir,voice.path,nil,nil,nil);
         assert([audio[@"kind"] isEqual:@"audio"] && [audio[@"seconds"] integerValue]==1);
         testHEIC(dir,base);
+        testNumberedPhoto(dir);
+        testCachedPhoto(dir);
         testAAC(dir,base);
         NSURL *clip=[base URLByAppendingPathComponent:@"movie.MOV"];
         testMovie(clip.path);

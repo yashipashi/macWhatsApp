@@ -22,6 +22,8 @@ static NSArray *MWThumbnailKey(NSDictionary *message, BOOL warming) {
         if (!path.isAbsolutePath || !c[@"media"][@"appleRoot"] || !c[@"media"][@"appleFile"] ||
             [message[@"view_once"] boolValue] || [c[@"view_once"] boolValue]) return nil;
         if (![kind isEqual:@"image"] && ![kind isEqual:@"video"]) return nil;
+        if ([c[@"media"][@"applePreview"] boolValue])
+            return [kind isEqual:@"image"] ? @[@"preview",path,@{@"kind":kind,@"media":c[@"media"]}] : nil;
         return @[[kind isEqual:@"image"] ? @"photo" : @"video",path,@{@"media":c[@"media"]}];
     }
     if (path.isAbsolutePath && ([kind isEqual:@"image"] || [kind isEqual:@"sticker"])) {
@@ -35,11 +37,13 @@ static NSArray *MWThumbnailKey(NSDictionary *message, BOOL warming) {
 
 static NSImage *MWReadThumbnail(NSArray *key, NSUInteger *cost) {
     NSString *kind=key[0], *value=key[1];
-    BOOL embedded=[kind isEqual:@"poster"];
-    NSURL *url=embedded ? nil : [NSURL fileURLWithPath:value];
+    BOOL embedded=[kind isEqual:@"poster"], preview=[kind isEqual:@"preview"];
+    NSURL *url=embedded || preview ? nil : [NSURL fileURLWithPath:value];
     CGImageRef thumb=NULL;
     NSImage *image=nil;
-    if ([kind isEqual:@"video"]) {
+    if (preview) {
+        thumb=MWApplePreviewCreateImage(key[2],1024);
+    } else if ([kind isEqual:@"video"]) {
         AVURLAsset *asset=[AVURLAsset URLAssetWithURL:url options:@{
             AVURLAssetReferenceRestrictionsKey:@(AVAssetReferenceRestrictionForbidAll),
             AVURLAssetShouldSupportAliasDataReferencesKey:@NO}];
@@ -209,5 +213,64 @@ static NSImage *MWReadThumbnail(NSArray *key, NSUInteger *cost) {
     _wanted=keys.set;
     for (MWThumbnailJob *job in _jobs.allValues) [self pruneJob:job];
     for (NSArray *key in keys) [self enqueue:key view:nil];
+}
+@end
+
+@implementation MWPhotoPreviewPanel {
+    __weak MWThumbnails *_loader;
+}
+- (instancetype)initWithMessage:(NSDictionary *)message loader:(MWThumbnails *)loader screen:(NSScreen *)screen {
+    NSDictionary *media=message[@"content"][@"media"];
+    if (![message[@"apple"] boolValue] || ![media[@"applePreview"] boolValue] || !MWThumbnailKey(message,NO)) return nil;
+    CGFloat width=MAX(1,[media[@"width"] doubleValue]), height=MAX(1,[media[@"height"] doubleValue]);
+    NSRect visible=screen.visibleFrame;
+    CGFloat scale=MIN(1,MIN(NSWidth(visible)*.8/width,NSHeight(visible)*.8/height));
+    NSRect frame=NSMakeRect(0,0,MAX(275,width*scale),MAX(245,height*scale));
+    if (!(self=[super initWithContentRect:frame styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskResizable
+        backing:NSBackingStoreBuffered defer:NO screen:screen])) return nil;
+    self.releasedWhenClosed=NO;
+    self.restorable=NO;
+    NSImageView *photo=[[NSImageView alloc] initWithFrame:frame];
+    photo.imageScaling=NSImageScaleProportionallyUpOrDown;
+    self.contentView=photo;
+    _loader=loader;
+    [self displayImage:message];
+    [self center];
+    return self;
+}
+- (void)displayImage:(NSDictionary *)message {
+    NSDictionary *media=message[@"content"][@"media"];
+    BOOL still=[media[@"appleVideoPoster"] boolValue];
+    self.title=still ? MWL(@"Video still") : MWL(@"Photo preview");
+    self.subtitle=still ? MWL(@"Original video unavailable on this Mac") :
+        [media[@"applePreview"] boolValue] ? MWL(@"Full-size photo unavailable on this Mac") : MWL(@"Full-size photo available");
+    NSImageView *photo=(NSImageView *)self.contentView;
+    photo.accessibilityLabel=self.title;
+    _message=message.copy;
+    [_loader load:message into:photo];
+}
+- (void)replaceMessage:(NSDictionary *)message {
+    if (!_message || ![message[@"apple"] boolValue] || !MWThumbnailKey(message,NO)) return;
+    if (![message[@"content"][@"kind"] isEqual:@"image"]) { [self close]; return; }
+    [self displayImage:message];
+}
+- (BOOL)performKeyEquivalent:(NSEvent *)event {
+    if (!(event.modifierFlags & (NSEventModifierFlagCommand|NSEventModifierFlagControl|NSEventModifierFlagOption|NSEventModifierFlagShift))) {
+        void (^step)(NSInteger)=_step;
+        switch (event.keyCode) {
+            case 49: case 53: if (!event.isARepeat) [self close]; return YES;
+            case 123: case 126: if (step) step(-1); return YES;
+            case 124: case 125: if (step) step(1); return YES;
+        }
+    }
+    return [super performKeyEquivalent:event];
+}
+- (void)close {
+    NSImageView *photo=(NSImageView *)self.contentView;
+    [_loader detach:photo];
+    photo.image=nil;
+    _message=nil;
+    _step=nil;
+    [super close];
 }
 @end

@@ -10,6 +10,8 @@ NS_ASSUME_NONNULL_BEGIN
 /// Progress keys: checked, documents, scannedDocuments, unavailable, done, failed.
 typedef void (^MWConversationSearchUpdate)(NSArray<NSDictionary *> *hits, NSDictionary *progress);
 typedef NSDictionary * _Nullable (^MWConversationArchive)(NSDictionary *request);
+typedef NSArray<NSDictionary *> * _Nullable (^MWConversationRoster)(BOOL (^cancelled)(void));
+typedef MWAppleHistory * _Nullable (^MWConversationApple)(NSString *chat);
 
 /// Search one immutable set of sources locally. Use on the main thread and
 /// cancel on a change of account, visibility, selected chat or linked sources.
@@ -19,10 +21,16 @@ typedef NSDictionary * _Nullable (^MWConversationArchive)(NSDictionary *request)
                  linkedChats:(NSArray<NSString *> *)linkedChats
                        apple:(nullable MWAppleHistory *)apple
                      archive:(nullable MWConversationArchive)archive NS_DESIGNATED_INITIALIZER;
+/// Search an authorized snapshot of the current account in chat recency
+/// order. Roster entries have chat, primary and name. Resolve the roster and
+/// each chat's non-overlapping Messages selection on the worker queue.
+- (instancetype)initWithAccount:(NSString *)account roster:(MWConversationRoster)roster
+                   appleForChat:(nullable MWConversationApple)appleForChat archive:(nullable MWConversationArchive)archive;
 - (instancetype)init NS_UNAVAILABLE;
 @property (nonatomic, copy, readonly) NSString *chat, *account;
 @property (nonatomic, copy, readonly) NSArray<NSString *> *linkedChats;
 @property (nonatomic, readonly, nullable) MWAppleHistory *apple;
+@property (nonatomic, readonly) BOOL allChats;
 - (void)startQuery:(NSString *)query update:(MWConversationSearchUpdate)update;
 /// Offline demo or generated, chronological fixtures only.
 - (void)startQuery:(NSString *)query messages:(nullable NSArray<NSDictionary *> *)messages

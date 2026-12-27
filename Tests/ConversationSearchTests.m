@@ -103,6 +103,44 @@ static void TestPaging(NSString *file) {
     assert(seen.count==hits.count);
 }
 
+static void TestAcrossChats(NSString *file) {
+    NSArray *roster=@[@{@"chat":@"a",@"primary":@"a",@"name":@"Alex"},
+        @{@"chat":@"former",@"primary":@"a",@"name":@"Old number"},
+        @{@"chat":@"b",@"primary":@"b",@"name":@"Bee"},
+        @{@"chat":@"group",@"primary":@"group",@"name":@"Team"}];
+    NSMutableSet *visited=[NSMutableSet set];
+    FixtureMessages *messages=[FixtureMessages new];
+    messages.rows=@[@{@"chat":@"b",@"id":@"apple:2",@"timestamp":@12,@"apple":@YES,
+        @"content":Text(@"memo"),@"appleParts":@[@{@"content":Text(@"memo")},@{@"content":Text(@"memo 2")}]}];
+    MWConversationSearch *scanner=[[MWConversationSearch alloc] initWithAccount:@"test"
+        roster:^NSArray *(BOOL (^cancelled)(void)) {
+            assert(!NSThread.isMainThread && !cancelled());
+            return roster;
+        } appleForChat:^MWAppleHistory *(NSString *jid) {
+            return [jid isEqual:@"b"] ? (id)messages : nil;
+        } archive:^NSDictionary *(NSDictionary *r){
+            if ([r[@"op"] isEqual:@"begin"]) return @{@"session":@12};
+            NSString *jid=r[@"chat"];
+            assert([r[@"session"] isEqual:@12] && [r[@"search"] boolValue] && ![visited containsObject:jid]);
+            [visited addObject:jid];
+            NSDictionary *content=[jid isEqual:@"former"] ? @{@"kind":@"document",
+                @"file_name":@"example.txt",@"media":@{@"path":file}} : Text(@"memo");
+            return Page(@[Message(jid,@"same",18,content)],nil,INT64_MAX,192);
+        }];
+    NSDictionary *stats=nil;
+    NSArray *hits=Search(scanner,@"memo",nil,&stats);
+    assert(scanner.allChats && ![stats[@"failed"] boolValue] && hits.count==6 && messages.calls==1);
+    assert([stats[@"chats"] isEqual:@4] && [stats[@"checked"] isEqual:@6] && visited.count==4);
+    assert([hits[2][@"id"] isEqual:@"apple:2:part:1"] && [hits[2][@"primary"] isEqual:@"b"]);
+    assert([hits[4][@"name"] isEqual:@"Team"] && [hits[4][@"chat"] isEqual:@"group"]);
+    assert([hits.lastObject[@"inside"] boolValue] && [hits.lastObject[@"primary"] isEqual:@"a"] &&
+        [hits.lastObject[@"name"] isEqual:@"Alex"] && [hits.lastObject[@"chat"] isEqual:@"former"]);
+    NSArray *demo=Search(scanner,@"memo",@[Message(@"private",@"secret",20,Text(@"memo")),
+        Message(@"b",@"ok",16,Text(@"memo"))],NULL);
+    assert(demo.count==1 && [demo[0][@"name"] isEqual:@"Bee"]);
+    puts("PASS account-wide chat search, primary labels, exact album jumps, linked documents and hidden source exclusion");
+}
+
 static void TestMetadata(NSString *file) {
     MWConversationSearch *scanner=[[MWConversationSearch alloc] initWithChat:@"a" account:@"demo"
         linkedChats:@[] apple:nil archive:^NSDictionary *(NSDictionary *r){ abort(); }];
@@ -166,6 +204,7 @@ int main(void) { @autoreleasepool {
         [NSUUID.UUID.UUIDString stringByAppendingPathExtension:@"txt"]];
     assert([@"This memo is inside a document" writeToFile:file atomically:YES encoding:NSUTF8StringEncoding error:NULL]);
     TestPaging(file);
+    TestAcrossChats(file);
     TestMetadata(file);
     TestCancellationAndFailures();
     assert([NSFileManager.defaultManager removeItemAtPath:file error:NULL]);

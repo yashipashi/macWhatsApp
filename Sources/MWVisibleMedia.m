@@ -1,4 +1,5 @@
 #import "MWApp.h"
+#import "MWAppleDownloads.h"
 #import "MWLocalization.h"
 #import <objc/runtime.h>
 #import <sys/stat.h>
@@ -307,6 +308,23 @@ static MWMediaQueue *MWQueueForAccount(MWAccount *account) {
 - (void)scheduleVisibleMedia {
     MWAccount *account=_active;
     NSString *chat=_store.selection;
+#if !MW_DEMO
+    // Apple transfers are independent of WhatsApp connectivity and can be
+    // requested in a historical window. Never offer prefetched or hidden rows.
+    MWAppleHistory *history=[self appleHistory];
+    __weak typeof(self) weak=self;
+    __weak MWAccount *origin=account;
+    __weak MWAppleHistory *source=history;
+    BOOL (^allowed)(void)=^BOOL{
+        MWApp *app=weak;
+        return app && !app->_demo && !app->_locked && app->_cover.hidden &&
+            source && source==[app appleHistory] && origin && origin==app->_active &&
+            [app->_store.selection isEqual:chat] && [app->_store visible:chat] &&
+            ![app->_store.chats[chat][@"locked"] boolValue] && ![origin.blocked containsObject:chat] &&
+            !app->_transcript.hiddenOrHasHiddenAncestor && MWAutoMediaEnabled(Prefs,origin.uid);
+    };
+    MWAppleVisibleDownloads(_window,allowed() ? _transcript.visibleMessages : @[],allowed);
+#endif
     if (_demo || !account || !chat.length) return;
     MWMediaQueue *queue=MWQueueForAccount(account);
     if (![queue.clearedChat isEqual:chat]) queue.clearedChat=nil;

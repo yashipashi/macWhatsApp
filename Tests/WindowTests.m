@@ -81,15 +81,15 @@ static void verifySharedPreviews(MWAccount *account) {
     MWOffscreenSharedSheet *sheet=[[MWOffscreenSharedSheet alloc] initForChat:@"trail@g.us" owner:account];
     [sheet loadSnapshot:@{
         @"media":@[
-            @{@"id":@"a",@"content":@{@"kind":@"image",@"caption":@"Sky",@"media":@{@"path":photo.path}}},
-            @{@"id":@"b",@"content":@{@"kind":@"video",@"media":@{@"path":@"https://example.invalid/clip.mov"}}},
-            @{@"id":@"c",@"content":@{@"kind":@"image",@"media":@{@"path":second.path}}},
+            @{@"id":@"a",@"timestamp":@300,@"content":@{@"kind":@"image",@"caption":@"Sky",@"media":@{@"path":photo.path}}},
+            @{@"id":@"b",@"timestamp":@200,@"content":@{@"kind":@"video",@"media":@{@"path":@"https://example.invalid/clip.mov"}}},
+            @{@"id":@"c",@"timestamp":@100,@"content":@{@"kind":@"image",@"media":@{@"path":second.path}}},
             @{@"id":@"private",@"content":@{@"kind":@"image",@"view_once":@YES,@"media":@{@"path":photo.path}}}],
         @"docs":@[@{@"id":@"d",@"content":@{@"kind":@"document",@"file_name":@"notes.txt",@"media":@{@"path":text.path}}}],
         @"links":@[@{@"message":@"e",@"url":@"https://example.invalid/test"}]
     }];
     NSTableView *list=[sheet valueForKey:@"list"];
-    CheckUI(list.numberOfRows==3 && [sheet canLook]);
+    CheckUI(list.numberOfRows==3 && [sheet canLook] && sheet.selectedItem==2);
     NSTableCellView *first=[list viewAtColumn:0 row:0 makeIfNecessary:YES];
     // This fixture runs inside a main-queue block. Queue our assertions
     // behind the thumbnail completions instead of spinning a nested runloop.
@@ -100,11 +100,11 @@ static void verifySharedPreviews(MWAccount *account) {
         CheckUI(first.imageView.image.size.width==64 && first.imageView.image.size.height==40);
         CheckUI(sheet.firstResponder==list && sharedKey(sheet,@" "));
         CheckUI(sheet.presentations==1 && !list.hiddenOrHasHiddenAncestor);
-        CheckUI([[sheet previewPanel:nil previewItemAtIndex:0].previewItemURL.path isEqual:photo.path]);
+        CheckUI([[sheet previewPanel:nil previewItemAtIndex:1].previewItemURL.path isEqual:photo.path]);
         for (NSView *child in sheet.contentView.subviews) CheckUI(![child isKindOfClass:QLPreviewView.class]);
-        CheckUI(sharedKey(sheet,@"\uf703") && list.selectedRow==2);
-        CheckUI([[sheet previewPanel:nil previewItemAtIndex:1].previewItemURL.path isEqual:second.path]);
         CheckUI(sharedKey(sheet,@"\uf702") && list.selectedRow==0);
+        CheckUI([[sheet previewPanel:nil previewItemAtIndex:0].previewItemURL.path isEqual:second.path]);
+        CheckUI(sharedKey(sheet,@"\uf703") && list.selectedRow==2);
         CheckUI(sharedKey(sheet,@"\033") && ![sheet valueForKey:@"previewRows"] && sheet.firstResponder==list);
         NSSegmentedControl *mode=[sheet valueForKey:@"mode"];
         NSSlider *size=[sheet valueForKey:@"size"];
@@ -113,15 +113,15 @@ static void verifySharedPreviews(MWAccount *account) {
         mode.selectedSegment=1; [sheet changeMode:mode];
         size.doubleValue=159; [sheet changeSize:size];
         CheckUI(list.numberOfColumns>=3 && list.numberOfRows==1 && list.rowHeight==191);
-        CheckUI(sharedKey(sheet,@"\uf703") && sheet.selectedItem==1);
+        CheckUI(sharedKey(sheet,@"\uf702") && sheet.selectedItem==1);
         NSMenu *menu=[sheet menuAtPoint:NSMakePoint(NSMidX([list rectOfColumn:2]),20)];
         snapshot(sheet.contentView.superview,@"SharedGrid.png");
         CheckUI(menu.numberOfItems==3 && sheet.selectedItem==2);
         CheckUI([menu itemAtIndex:0].action==@selector(quickLookItem:) && [menu itemAtIndex:0].enabled);
         CheckUI([menu itemAtIndex:1].action==@selector(saveItem:) && [menu itemAtIndex:1].enabled);
         [sheet openMessage:[menu itemAtIndex:2]];
-        CheckUI([sheet.messageID isEqual:@"c"]);
-        CheckUI(sharedKey(sheet,@" ") && [[sheet previewPanel:nil previewItemAtIndex:1].previewItemURL.path isEqual:second.path]);
+        CheckUI([sheet.messageID isEqual:@"a"]);
+        CheckUI(sharedKey(sheet,@" ") && [[sheet previewPanel:nil previewItemAtIndex:1].previewItemURL.path isEqual:photo.path]);
         CheckUI(sharedKey(sheet,@" "));
         menu=[sheet menuAtPoint:NSMakePoint(NSMidX([list rectOfColumn:1]),20)];
         CheckUI(![menu itemAtIndex:0].enabled && ![menu itemAtIndex:1].enabled && [menu itemAtIndex:2].enabled);
@@ -575,6 +575,27 @@ static void verifySounds(MWApp *app,MWAccount *account) {
     [self receive:@[@{@"type":@"Contacts",@"items":@[@{@"id":@"maya@example.invalid",@"full_name":@"Maya Chen"}]}] account:_active];
     puts("PASS delayed group contact names, stable unrelated messages and unchanged draft");
 }
+- (void)verifyAllChatSearch:(dispatch_block_t)completion {
+    NSString *current=_store.selection;
+    NSSegmentedControl *scope=[self->_chatResults valueForKey:@"scope"];
+    CheckUI(scope.selectedSegment==0 && self->_chatSearch.searchMenuTemplate.numberOfItems==2);
+    self->_chatSearch.stringValue=@"sourdough";
+    scope.selectedSegment=1;
+    [scope sendAction:scope.action to:scope.target];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,450*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+        NSArray *all=[self->_chatResults valueForKey:@"hits"];
+        CheckUI(all.count==1 && [all[0][@"name"] isEqual:@"Theo Brooks"]);
+        CheckUI([self->_search.stringValue isEqual:@"Maya"] && [self->_input.string isEqual:@"Draft for this chat"]);
+        [self chatSearchCommand:@selector(insertNewline:)];
+        CheckUI([self->_store.selection isEqual:@"theo@example.invalid"] && !self->_chatResults.hidden);
+        [self chatSearchCommand:@selector(cancelOperation:)];
+        [self showChat:current message:nil];
+        CheckUI([self->_input.string isEqual:@"Draft for this chat"] && self->_chatResults.hidden);
+        puts("PASS All Chats scope searches past the sidebar filter, labels the source and jumps across chats");
+        // Let the demo's LoadChat response restore the original conversation before testing replies.
+        dispatch_async(dispatch_get_main_queue(),completion);
+    });
+}
 - (void)exercise {
     CheckUI(_demo && !_active.engine);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 16*NSEC_PER_SEC),dispatch_get_main_queue(),^{ fprintf(stderr,"Timed out testing the offline window\n"); exit(2); });
@@ -653,6 +674,7 @@ static void verifySounds(MWApp *app,MWAccount *account) {
                     CheckUI(self->_chatResults.hidden && [self->_search.stringValue isEqual:@"Maya"]);
                     CheckUI([self->_input.string isEqual:@"Draft for this chat"]);
                     puts("PASS independent chat filter and conversation search with result navigation and draft preservation");
+                    [self verifyAllChatSearch:^{
                     [self filter:@"All"];
                     [self setComposerText:@"Next draft"];
                     [self receive:@[@{@"type":@"SendRefused",@"chat":@"trail@g.us",@"text":@"Unsent"}] account:self->_active];
@@ -700,6 +722,7 @@ static void verifySounds(MWApp *app,MWAccount *account) {
                     verifyQR(self->_cover.subviews.firstObject.subviews.firstObject, modules);
                     puts("PASS window, layout, replies, drafts, reactions, stars, filtering, pagination, search, stale responses, receipts, locking and pairing with or without a QR code");
                     exit(0);
+                    }];
                 });
             });
         });

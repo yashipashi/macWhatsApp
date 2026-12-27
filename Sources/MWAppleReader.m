@@ -1,5 +1,6 @@
 #import "MWAppleReader.h"
 #import "MWAppleAttachment.h"
+#import "MWAppleDownloads.h"
 #import "MWAppleLocation.h"
 #import <sqlite3.h>
 
@@ -130,7 +131,8 @@ static NSString *MessageBody(sqlite3_stmt *s) {
     return text;
 }
 
-static NSArray<NSDictionary *> *BodyParts(sqlite3_stmt *s, sqlite3_stmt *attachments, NSURL *folder, BOOL *failed, NSString *section) {
+static NSArray<NSDictionary *> *BodyParts(sqlite3_stmt *s, sqlite3_stmt *attachments, NSURL *folder,
+                                         MWAppleSyndication *previews, BOOL *failed, NSString *section) {
     NSMutableArray<NSDictionary *> *items=[NSMutableArray array];
     BOOL hiddenPreview=NO;
     if (attachments) {
@@ -156,6 +158,10 @@ static NSArray<NSDictionary *> *BodyParts(sqlite3_stmt *s, sqlite3_stmt *attachm
             }
             NSString *reason=nil;
             NSDictionary *file=MWAppleResolveAttachment(folder,filename,name,mime,uti,&reason);
+            if (!file && previews && !sqlite3_column_int(attachments,8)) {
+                file=[previews previewForFile:filename transfer:Text(attachments,5,64)
+                                    message:Text(s,7,192) mime:mime];
+            }
             NSDictionary *content=file ? MWAppleLocation(nil,file) ?: file : nil;
             if ([content[@"kind"] isEqual:@"audio"] && sqlite3_column_int(s,13)) {
                 NSMutableDictionary *voice=content.mutableCopy;
@@ -163,13 +169,21 @@ static NSArray<NSDictionary *> *BodyParts(sqlite3_stmt *s, sqlite3_stmt *attachm
                 content=voice.copy;
             }
             if (section && [content[@"kind"] isEqual:@"location"]) content=file;
-            if (content) [items addObject:@{@"content":content}];
+            BOOL preview=[content[@"media"][@"applePreview"] boolValue];
+            NSDictionary *fetch=nil;
+            if ((!content || preview) && sqlite3_column_int(attachments,7)) {
+                fetch=MWAppleDownloadDescriptor(folder,filename,Text(attachments,5,64),sqlite3_column_int64(attachments,6));
+            }
+            if (content) [items addObject:fetch ? @{@"content":content,@"appleFetch":fetch} : @{@"content":content}];
             else {
+                if (fetch && [reason isEqual:@"File missing at the path recorded by Messages"])
+                    reason=@"Not downloaded from Messages";
                 NSMutableDictionary *missing=Unavailable(AttachmentLabel(mime,name),reason).mutableCopy;
+                if (fetch) missing[@"appleFetch"]=fetch;
                 if (section) {
                     NSString *suffix=(name.length ? name : filename).pathExtension.lowercaseString;
                     BOOL likelyMedia=media || [@[@"jpg",@"jpeg",@"png",@"gif",@"heic",@"heif",@"mov",@"mp4",
-                        @"m4a",@"mp3",@"caf",@"wav",@"aac",@"webp"] containsObject:suffix];
+                        @"m4a",@"mp3",@"caf",@"wav",@"aac",@"webp",@"mkv"] containsObject:suffix];
                     missing[@"section"]=likelyMedia ? @"media" : @"docs";
                 }
                 [items addObject:missing.copy];
@@ -222,9 +236,12 @@ static sqlite3_stmt *AttachmentQuery(sqlite3 *db) {
     NSSet *a=Columns(db,@"attachment");
     if (a && Columns(db,@"message_attachment_join")) {
         NSString *query=[NSString stringWithFormat:
-            @"SELECT %@,%@,%@,%@,%@ FROM message_attachment_join j JOIN attachment a ON a.ROWID=j.attachment_id "
+            @"SELECT %@,%@,%@,%@,%@,%@,%@,(%@ IS NOT NULL AND %@ IN (0,5) AND COALESCE(%@,0)=0),%@ "
+            "FROM message_attachment_join j JOIN attachment a ON a.ROWID=j.attachment_id "
             "WHERE j.message_id=? ORDER BY a.ROWID LIMIT 100",
-            Column(a,@"a.mime_type"),Column(a,@"a.transfer_name"),Column(a,@"a.filename"),Column(a,@"a.uti"),Column(a,@"a.hide_attachment")];
+            Column(a,@"a.mime_type"),Column(a,@"a.transfer_name"),Column(a,@"a.filename"),Column(a,@"a.uti"),Column(a,@"a.hide_attachment"),
+            Column(a,@"a.guid"),Column(a,@"a.total_bytes"),Column(a,@"a.ck_record_id"),Column(a,@"a.transfer_state"),
+            Column(a,@"a.is_commsafety_sensitive"),Column(a,@"a.is_commsafety_sensitive")];
         attachments=Prepare(db,query);
     }
     return attachments;
@@ -494,6 +511,7 @@ static BOOL ApplyTapbacks(sqlite3 *db,NSString *prefix,NSString *source,NSSet *c
             sqlite3_bind_int64(s,next,MIN(limit,(NSUInteger)INT64_MAX));
 
             sqlite3_stmt *attachments=AttachmentQuery(db);
+            MWAppleSyndication *previews=[[MWAppleSyndication alloc] initWithMessagesDatabase:self->_url];
             NSMutableArray *results=[NSMutableArray array];
             NSMutableDictionary *byGUID=[NSMutableDictionary dictionary];
             int rc;
@@ -501,7 +519,7 @@ static BOOL ApplyTapbacks(sqlite3 *db,NSString *prefix,NSString *source,NSSet *c
             while ((rc=sqlite3_step(s))==SQLITE_ROW) @autoreleasepool {
                 sqlite3_int64 rid=sqlite3_column_int64(s,0), raw=sqlite3_column_int64(s,1);
                 BOOL own=sqlite3_column_int(s,2)!=0;
-                NSArray *parts=BodyParts(s,attachments,folder,&failed,nil);
+                NSArray *parts=BodyParts(s,attachments,folder,previews,&failed,nil);
                 if (failed) break;
                 sqlite3_int64 read=sqlite3_column_int64(s,8), delivered=sqlite3_column_int64(s,9);
                 NSString *status=!own ? @"none" : read>0 ? @"read" : delivered>0 ? @"delivered" :
@@ -518,6 +536,8 @@ static BOOL ApplyTapbacks(sqlite3 *db,NSString *prefix,NSString *source,NSSet *c
                 if (own && read>0) row[@"read_at"]=UnixSeconds(read);
                 NSString *guid=Text(s,7,192);
                 if (guid.length) byGUID[guid]=row;
+                if (guid.length==36 && (parts.count>1 || row[@"appleUnavailable"] || row[@"content"][@"media"]))
+                    row[@"appleGUID"]=guid;
                 [results addObject:row];
             }
             sqlite3_finalize(s);

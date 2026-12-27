@@ -26,7 +26,9 @@ typedef void (^MWSpotlightUpdate)(NSDictionary *progress);
                apple:(nullable MWSpotlightApple)apple;
 /// Stop work. Use purge for opt-out, loss of access, a lock or account change.
 - (void)cancel;
-- (void)purge:(nullable void (^)(BOOL success))completion;
+/// Completion runs on main. Only nil confirms the history domain was cleared.
+/// A successful purge covers the next replacement on this same writer.
+- (void)purge:(void (^)(NSError * _Nullable error))completion;
 /// Returns chat, primary, timestamp, id and apple. Recheck current eligibility
 /// and links before opening. The identifier is a routing hint, never authority.
 + (nullable NSDictionary *)decodeIdentifier:(NSString *)identifier account:(NSString *)account;

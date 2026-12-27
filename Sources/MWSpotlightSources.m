@@ -5,14 +5,20 @@
 #import <sys/stat.h>
 
 @interface MWSpotlightSources ()
-- (instancetype)initWithUID:(NSString *)uid owner:(NSString *)owner store:(MWStore *)store;
+- (instancetype)initWithUID:(NSString *)uid owner:(NSString *)owner store:(MWStore *)store inApp:(BOOL)inApp;
 @end
 
 @implementation MWApp (SpotlightSources)
 - (MWSpotlightSources *)spotlightSources {
+    return [self historySourcesForInAppSearch:NO];
+}
+- (MWSpotlightSources *)allChatSearchSources {
+    return [self historySourcesForInAppSearch:YES];
+}
+- (MWSpotlightSources *)historySourcesForInAppSearch:(BOOL)inApp {
     if (_demo || _active.demo || _locked || !_cover.hidden || !_active.uid.length ||
         _store!=_active.store || ![_store.me[@"id"] length]) return nil;
-    return [[MWSpotlightSources alloc] initWithUID:_active.uid owner:_store.me[@"id"] store:_store];
+    return [[MWSpotlightSources alloc] initWithUID:_active.uid owner:_store.me[@"id"] store:_store inApp:inApp];
 }
 @end
 
@@ -73,7 +79,7 @@ static NSArray *DatabaseIdentity(NSURL *folder) {
     NSDictionary *_config, *_links;
     NSArray *_pending;
     NSDictionary *_roster, *_otherNames, *_excluded;
-    BOOL _useContacts, _accessing, _resolved, _missingDatabase;
+    BOOL _useContacts, _accessing, _resolved, _missingDatabase, _inApp;
     NSURL *_folder;
     NSArray *_database;
     MWAppleReader *_reader;
@@ -81,9 +87,9 @@ static NSArray *DatabaseIdentity(NSURL *folder) {
     NSDictionary *_selections;
 }
 
-- (instancetype)initWithUID:(NSString *)uid owner:(NSString *)owner store:(MWStore *)store {
+- (instancetype)initWithUID:(NSString *)uid owner:(NSString *)owner store:(MWStore *)store inApp:(BOOL)inApp {
     if (!(self=[super init])) return nil;
-    _uid=uid.copy; _owner=owner.copy;
+    _uid=uid.copy; _owner=owner.copy; _inApp=inApp;
     _config=[Prefs dictionaryForKey:MWHistoryKey(uid)] ?: @{@"contacts":@YES};
     _links=[Prefs dictionaryForKey:MWLinkKey(uid)] ?: @{};
     _chats=@[];
@@ -96,7 +102,7 @@ static NSArray *DatabaseIdentity(NSURL *folder) {
         NSDictionary *chat=store.chats[jid];
         BOOL direct=[chat[@"kind"] isEqual:@"direct"];
         if (direct && [chat[@"name"] length]) names[jid]=chat[@"name"];
-        BOOL eligible=![chat[@"locked"] boolValue] && [chat[@"ephemeral_expiration"] longLongValue]<=0 &&
+        BOOL eligible=![chat[@"locked"] boolValue] && (inApp || [chat[@"ephemeral_expiration"] longLongValue]<=0) &&
                       [store visible:jid];
         if (eligible) [rows addObject:@{@"chat":jid,@"name":MWName(chat),@"stamp":chat[@"last_activity"] ?: @0}];
         if (!direct || [jid isEqual:owner] || [jid isEqual:store.me[@"lid"]] ||
@@ -204,7 +210,7 @@ static NSArray *DatabaseIdentity(NSURL *folder) {
         NSString *jid=row[@"chat"], *primary=dest[jid];
         [descriptors addObject:@{@"chat":jid,@"name":row[@"name"],@"stamp":row[@"stamp"],@"primary":primary}];
         NSDictionary *host=_roster[jid];
-        if (!_reader || !host || ![jid isEqual:primary]) continue;
+        if (!_reader || !host || (!_inApp && ![jid isEqual:primary])) continue;
         primaryRoster[jid]=host;
         NSString *name=host[@"name"], *key=[MWAppleContacts normalizedName:name];
         NSMutableSet *duplicates=key ? [names[key] mutableCopy] : nil;
@@ -216,6 +222,21 @@ static NSArray *DatabaseIdentity(NSURL *folder) {
     if (!_reader) _excluded=nil;
     _selections=[self selectionsForHandles:handles matcher:matcher cancelled:cancelled];
     if (!_selections) return NO;
+    if (_inApp && _selections.count) {
+        // A former number can have its own manually selected addresses.
+        // Search those too, assigning overlapping handles to their primary
+        // conversation first so a single Apple row never appears twice.
+        NSMutableSet *seen=[NSMutableSet set];
+        NSMutableDictionary *unique=[NSMutableDictionary dictionary];
+        for (int pass=0;pass<2;pass++) for (NSDictionary *row in descriptors) {
+            NSString *jid=row[@"chat"];
+            if ([jid isEqual:row[@"primary"]]!=(pass==0) || !_selections[jid]) continue;
+            NSMutableOrderedSet *owned=[NSMutableOrderedSet orderedSetWithArray:_selections[jid]];
+            [owned minusSet:seen];
+            if (owned.count) { unique[jid]=owned.array.copy; [seen addObjectsFromArray:owned.array]; }
+        }
+        _selections=unique.copy;
+    }
     _resolved=YES;
     if (cancelled() || !self.isCurrent) { _resolved=NO; return NO; }
     _chats=descriptors.copy;

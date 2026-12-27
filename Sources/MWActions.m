@@ -29,6 +29,11 @@ static NSArray *names(NSArray *rows) {
         }
         return;
     }
+    if ([action isEqual:@"checkBackup"]) {
+        if ([m[@"backupMissing"] boolValue] && ![m[@"apple"] boolValue])
+            [self checkBackupMessage:m afterDownload:NO];
+        return;
+    }
     if (!mid || m[@"linkedChat"] || [m[@"apple"] boolValue] || ![m[@"chat"] isEqual:chat]) return;
     if ([self attachmentAction:action message:m]) return;
     if ([action isEqual:@"reply"] || [action isEqual:@"edit"]) {

@@ -1,6 +1,9 @@
 #import "MWApp.h"
 #import "MWYearDial.h"
 #import "MWAppleAttachment.h"
+#import "MWAppleDownloads.h"
+#import "MWThumbnails.h"
+#import "ApplePreviewFixture.h"
 #import <Quartz/Quartz.h>
 #import <assert.h>
 
@@ -27,6 +30,9 @@
 - (void)restoreSize;
 - (void)openMessage:(id)sender;
 - (void)previewRow:(NSInteger)row;
+- (BOOL)canLook;
+- (void)appleViewportChanged;
+- (NSMenu *)menuAtPoint:(NSPoint)point;
 - (BOOL)previewPanel:(QLPreviewPanel *)panel handleEvent:(NSEvent *)event;
 @property (readonly) NSString *messageID, *source;
 @property (readonly) long long timestamp;
@@ -67,9 +73,15 @@
 @end
 @interface MWTestSharedSheet : MWSharedSheet
 @property MWTestQuickLook *popup;
+@property NSArray *pending;
 @end
 @implementation MWTestSharedSheet
 - (BOOL)isVisible { return YES; }
+- (NSWindowOcclusionState)occlusionState { return NSWindowOcclusionStateVisible; }
+- (void)visibleAppleItemsSettled:(NSArray *)items {
+    assert(NSThread.isMainThread);
+    self.pending=items;
+}
 - (QLPreviewPanel *)attachmentPanel { return (id)_popup; }
 @end
 
@@ -146,6 +158,8 @@ static NSDictionary *yearPage(NSDictionary *query) {
 
 @interface MWSharedAppleFixture : NSObject
 @property NSDictionary *document;
+@property NSDictionary *photo;
+@property BOOL changedGUID;
 @end
 @implementation MWSharedAppleFixture
 - (NSDictionary *)sharedPage:(NSDictionary *)request {
@@ -156,7 +170,12 @@ static NSDictionary *yearPage(NSDictionary *query) {
     NSMutableDictionary *row=[@{@"chat":mainChat,@"medium":@"iMessage",@"apple":@YES,
         @"timestamp":@(boundary),@"id":@"apple:42:part:1"} mutableCopy];
     if ([request[@"section"] isEqual:@"media"]) {
-        row[@"content"]=@{@"kind":@"audio",@"voice_note":@YES};
+        row[@"content"]=_photo ?: @{@"kind":@"audio",@"voice_note":@YES};
+        if (_photo) row[@"appleGUID"]=_changedGUID ? @"00000000-89AB-CDEF-0123-456789ABCDEF" : @"01234567-89AB-CDEF-0123-456789ABCDEF";
+        if ([_photo[@"media"][@"applePreview"] boolValue] || [_photo[@"kind"] isEqual:@"text"]) {
+            row[@"appleRefresh"]=@"apple-fixture";
+            row[@"appleFetch"]=@{@"fixture":@YES};
+        }
     } else if ([request[@"section"] isEqual:@"docs"]) {
         row[@"content"]=_document;
     } else {
@@ -166,6 +185,103 @@ static NSDictionary *yearPage(NSDictionary *query) {
     return @{@"items":@[row],@"more":@NO};
 }
 @end
+
+// An older file becomes available while Quick Look is open on a newer one.
+// Only the visible subset is eligible for bounded, exact re-reads.
+@interface MWVisibleAppleFixture : NSObject
+@property NSArray *rows;
+@property NSDictionary *document;
+@property NSUInteger checked;
+@property BOOL delivered;
+@end
+@implementation MWVisibleAppleFixture
+- (NSDictionary *)sharedPage:(NSDictionary *)request {
+    assert(!NSThread.isMainThread && [request[@"chat"] isEqual:mainChat]);
+    if (!request[@"cursor"]) return @{@"items":_rows.reverseObjectEnumerator.allObjects,@"more":@NO};
+    assert(![request[@"older"] boolValue] && [request[@"limit"] integerValue]==1);
+    NSMutableDictionary *item=[_rows[[request[@"cursor"] integerValue]] mutableCopy];
+    self.checked++;
+    if (self.checked==1 || (self.delivered && [request[@"cursor"] integerValue]>=29)) {
+        item[@"content"]=_document;
+        [item removeObjectForKey:@"appleRefresh"];
+        [item removeObjectForKey:@"appleFetch"];
+        if ([request[@"cursor"] isEqual:@"29"]) item[@"appleGUID"]=NSUUID.UUID.UUIDString;
+    }
+    return @{@"items":@[item],@"more":@NO};
+}
+@end
+
+static void checkVisibleWindow(MWAccount *owner,NSDictionary *document) {
+    MWTestSharedSheet *sheet=[[MWTestSharedSheet alloc] initForChat:mainChat owner:owner];
+    MWTestQuickLook *panel=[MWTestQuickLook new];
+    panel.sheet=sheet; sheet.popup=panel;
+    MWVisibleAppleFixture *apple=[MWVisibleAppleFixture new];
+    NSMutableArray *records=[NSMutableArray array];
+    for (NSUInteger i=0;i<32;i++) {
+        NSMutableDictionary *row=[@{@"chat":mainChat,@"medium":@"iMessage",@"apple":@YES,
+            @"timestamp":@(boundary+i),@"id":[NSString stringWithFormat:@"apple:%lu",i+1],
+            @"appleGUID":NSUUID.UUID.UUIDString,@"content":i==31 ? document : @{@"kind":@"text",@"text":@"[File]"}} mutableCopy];
+        if (i!=31) {
+            row[@"appleRefresh"]=@(i).stringValue;
+            row[@"appleFetch"]=@{@"transfer":[NSString stringWithFormat:@"at_%lu_fixture",i]};
+        }
+        [records addObject:row.copy];
+    }
+    apple.rows=records; apple.document=document;
+    sheet.apple=(id)apple;
+    NSSegmentedControl *tabs=[sheet valueForKey:@"tabs"];
+    tabs.selectedSegment=1;
+    [sheet loadArchive:@[mainChat] account:@"test" read:^NSDictionary *(NSDictionary *q) {
+        return [q[@"op"] isEqual:@"begin"] ? @{@"session":@1} : @{@"items":@[],@"more":@NO};
+    }];
+    NSTableView *table=[sheet valueForKey:@"list"];
+    waitFor(^BOOL{ return table.numberOfRows==32; });
+    [sheet previewRow:31];
+    assert(panel.count==1 && panel.currentPreviewItemIndex==0);
+    NSInteger first=[sheet firstVisibleItem];
+    NSPoint anchor=table.visibleRect.origin;
+    assert(first>0 && first<27);
+    waitFor(^BOOL{ return panel.count==2; });
+    assert(apple.checked==4 && sheet.pending.count==31-first);
+    assert([sheet selectedItem]==31 && panel.currentPreviewItemIndex==1 && NSEqualPoints(table.visibleRect.origin,anchor));
+    NSArray *rows=[sheet valueForKey:@"rows"];
+    assert(rows[first][@"path"] && !rows[first-1][@"path"]);
+    // Arrival hints are local-only. Check the exact album part, including
+    // arrivals during an in-flight read, without restarting the rotation.
+    NSArray *published=sheet.pending;
+    NSTimer *timer=[sheet valueForKey:@"appleTimer"];
+    timer.fireDate=NSDate.distantFuture;
+    NSNotificationCenter *center=NSNotificationCenter.defaultCenter;
+    void (^arrived)(NSInteger)=^(NSInteger i){
+        [center postNotificationName:MWAppleFetchChanged object:nil
+            userInfo:@{@"arrivedTransfer":records[i][@"appleFetch"][@"transfer"]}];
+    };
+    [center postNotificationName:MWAppleFetchChanged object:nil];
+    arrived(first-1);
+    assert(![sheet valueForKey:@"appleCheck"] && ![sheet valueForKey:@"appleArrivals"]);
+    apple.delivered=YES;
+    NSOperationQueue *queue=[sheet valueForKey:@"queue"];
+    queue.suspended=YES;
+    arrived(29);
+    assert([sheet valueForKey:@"appleCheck"]);
+    arrived(30);
+    arrived(30);
+    queue.suspended=NO;
+    waitFor(^BOOL{ return panel.count==3 && ![sheet valueForKey:@"appleCheck"]; });
+    assert(apple.checked==6 && !rows[29][@"path"] && rows[30][@"path"]);
+    assert(sheet.pending==published && timer==[sheet valueForKey:@"appleTimer"] && timer.fireDate.timeIntervalSinceNow>60);
+    assert([[sheet valueForKey:@"appleOffset"] integerValue]==4 && [[sheet valueForKey:@"appleRounds"] integerValue]==1);
+    assert([sheet selectedItem]==31 && panel.currentPreviewItemIndex==2 && NSEqualPoints(table.visibleRect.origin,anchor));
+    arrived(30);
+    assert(![sheet valueForKey:@"appleCheck"] && ![sheet valueForKey:@"appleArrivals"]);
+    [panel key:123];
+    assert([sheet selectedItem]==30);
+    [panel key:123];
+    assert([sheet selectedItem]==first);
+    [sheet close];
+    assert(!sheet.pending.count && !panel.visible);
+    puts("PASS visible Apple arrivals reread only exact parts and preserve paging, gallery, selection and scroll position");
+}
 
 static void checkMixedHistory(MWAccount *owner) {
     MWTestSharedSheet *sheet=[[MWTestSharedSheet alloc] initForChat:mainChat owner:owner];
@@ -180,6 +296,10 @@ static void checkMixedHistory(MWAccount *owner) {
     BOOL (^idle)(void)=^BOOL{ return ![[sheet valueForKey:@"busy"] boolValue] && ![sheet valueForKey:@"boundsPager"]; };
     MWYearDial *dial=[sheet valueForKey:@"yearDial"];
     waitFor(^BOOL{ return idle() && [[sheet valueForKey:@"rows"] count]==100; });
+    NSTableView *grid=[sheet valueForKey:@"list"];
+    assert([sheet selectedItem]==99 && NSMaxRange([grid rowsInRect:grid.visibleRect])==100);
+    assert([[dial valueForKey:@"first"] longLongValue]==sharedDate(619));
+    assert([[dial valueForKey:@"last"] longLongValue]==sharedDate(0));
     NSEvent *jump=[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:NSEventModifierFlagCommand
         timestamp:0 windowNumber:0 context:nil characters:@"j" charactersIgnoringModifiers:@"j" isARepeat:NO keyCode:38];
     assert([sheet performKeyEquivalent:jump] && !dial.hidden && dial.onSelect);
@@ -187,33 +307,32 @@ static void checkMixedHistory(MWAccount *owner) {
     dial.onSelect(1);
     waitFor(idle);
     NSArray *rows=[sheet valueForKey:@"rows"];
-    assert(rows.count==100 && [rows.lastObject[@"timestamp"] longLongValue]==sharedDate(619));
-    assert([sheet selectedItem]==99 && [rows.lastObject[@"chat"] isEqual:other]);
-    [sheet readDirection:YES];
-    waitFor(idle);
+    assert(rows.count==100 && [rows.firstObject[@"timestamp"] longLongValue]==sharedDate(619));
+    assert([sheet selectedItem]==0 && [rows.firstObject[@"chat"] isEqual:other] && [sheet firstVisibleItem]==0);
+    [grid scrollRowToVisible:99];
+    waitFor(^BOOL{ return idle() && [[sheet valueForKey:@"rows"] count]>100; });
     // A cursor can run dry in the middle of a tie. The merger yields
     // before emitting the next source's row out of order.
     rows=[sheet valueForKey:@"rows"];
-    assert(rows.count>100 && rows.count<=200 && [sheet selectedItem]==(NSInteger)rows.count-1);
+    assert(rows.count>100 && rows.count<=200 && [sheet selectedItem]==0);
 
     dial.onSelect(boundary);
     waitFor(idle);
     rows=[sheet valueForKey:@"rows"];
     NSInteger i=[sheet selectedItem];
-    assert(rows.count==200 && i==99);
-    assert([rows[i-2][@"chat"] isEqual:mainChat] && [rows[i-1][@"chat"] isEqual:other]);
-    assert([rows[i-2][@"timestamp"] longLongValue]==boundary && [rows[i-1][@"timestamp"] longLongValue]==boundary);
+    assert(rows.count==200 && i==100);
+    assert([rows[i+2][@"chat"] isEqual:mainChat] && [rows[i+1][@"chat"] isEqual:other]);
+    assert([rows[i+2][@"timestamp"] longLongValue]==boundary && [rows[i+1][@"timestamp"] longLongValue]==boundary);
     assert([rows[i][@"apple"] boolValue] && [rows[i][@"medium"] isEqual:@"iMessage"]);
     assert([rows[i][@"heading"] isEqual:@"Voice message"] && [rows[i][@"kind"] isEqual:@"audio"]);
-    assert([rows[i+1][@"timestamp"] longLongValue]<boundary);
+    assert([rows[i-1][@"timestamp"] longLongValue]<boundary);
     [sheet openMessage:nil];
     assert([sheet.messageID isEqual:@"apple:42:part:1"] && [sheet.source isEqual:mainChat] && sheet.timestamp==boundary);
     // Change layout without persisting any options. Scroll the actual grid
-    // to its newer edge. Repacking a non-whole grid row must keep its first
+    // to its older edge. Repacking a non-whole grid row must keep its first
     // visible item and the selected source, even if they change columns.
     NSSegmentedControl *mode=[sheet valueForKey:@"mode"];
     NSSlider *size=[sheet valueForKey:@"size"];
-    NSTableView *grid=[sheet valueForKey:@"list"];
     mode.selectedSegment=1;
     [sheet restoreSize];
     size.doubleValue=104;
@@ -228,7 +347,7 @@ static void checkMixedHistory(MWAccount *owner) {
     NSUInteger before=rows.count;
     waitFor(^BOOL{ return idle() && [[sheet valueForKey:@"rows"] count]>before; });
     rows=[sheet valueForKey:@"rows"];
-    // Layout can also request an older page. Only prepended items shift the
+    // Layout can also request a newer page. Only prepended items shift the
     // anchor, so locate its original row object rather than using total growth.
     NSInteger shifted=[rows indexOfObjectIdenticalTo:topItem];
     assert(shifted>anchor && shifted<(NSInteger)rows.count && rows[[sheet selectedItem]]==selected);
@@ -236,7 +355,7 @@ static void checkMixedHistory(MWAccount *owner) {
     assert(fabs(NSMinY([grid rectOfRow:[sheet tableRow:shifted]])-NSMinY(grid.visibleRect)-topOffset)<1.5);
     before=rows.count;
     waitFor(idle);
-    [sheet readMore];
+    [sheet readDirection:YES];
     waitFor(idle);
     rows=[sheet valueForKey:@"rows"];
     assert(rows.count>before && rows[[sheet selectedItem]]==selected);
@@ -250,9 +369,9 @@ static void checkMixedHistory(MWAccount *owner) {
     assert(grid.numberOfColumns==1 && rows[[sheet selectedItem]]==selected);
     puts("PASS grid prepend preserves visible anchor and selection, trailing partial row and size changes");
     NSMutableSet *seen=[NSMutableSet set];
-    long long previous=INT64_MAX;
+    long long previous=INT64_MIN;
     for (NSDictionary *row in rows) {
-        assert([row[@"timestamp"] longLongValue]<=previous);
+        assert([row[@"timestamp"] longLongValue]>=previous);
         previous=[row[@"timestamp"] longLongValue];
         NSArray *identity=@[row[@"chat"],row[@"id"]];
         assert(![seen containsObject:identity]);
@@ -261,11 +380,27 @@ static void checkMixedHistory(MWAccount *owner) {
     dial.onSelect(0);
     waitFor(idle);
     rows=[sheet valueForKey:@"rows"];
-    assert([sheet selectedItem]==0 && [rows.firstObject[@"timestamp"] longLongValue]==sharedDate(0));
+    assert([sheet selectedItem]==(NSInteger)rows.count-1 && [rows.lastObject[@"timestamp"] longLongValue]==sharedDate(0));
+    assert(NSMaxRange([grid rowsInRect:grid.visibleRect])==rows.count);
     puts("PASS bounded Beginning, Jan 1 and Latest, three-source ties, voice messages, two-sided paging and Apple targets");
 
     NSSearchField *filter=[sheet valueForKey:@"filter"];
     NSSegmentedControl *tabs=[sheet valueForKey:@"tabs"];
+    filter.stringValue=@"Trip";
+    [sheet changed:nil];
+    waitFor(^BOOL{ return idle() && ![[sheet valueForKey:@"more"] boolValue]; });
+    rows=[sheet valueForKey:@"rows"];
+    assert(rows.count==1239 && [sheet selectedItem]==1238);
+    assert([rows.firstObject[@"timestamp"] longLongValue]==sharedDate(619) &&
+           [rows.lastObject[@"timestamp"] longLongValue]==sharedDate(0));
+    dial.onSelect(1);
+    assert([sheet selectedItem]==0 && [sheet firstVisibleItem]==0);
+    dial.onSelect(boundary);
+    i=[sheet selectedItem];
+    assert([rows[i-1][@"timestamp"] longLongValue]<boundary && [rows[i][@"timestamp"] longLongValue]==boundary);
+    dial.onSelect(0);
+    assert([sheet selectedItem]==1238 && NSMaxRange([grid rowsInRect:grid.visibleRect])==rows.count);
+    puts("PASS filtered media in chat order with matching Beginning, year and Latest targets");
     tabs.selectedSegment=2;
     filter.stringValue=@"apple-link";
     [sheet changed:nil];
@@ -279,6 +414,7 @@ static void checkMixedHistory(MWAccount *owner) {
     assert([@"fixture" writeToURL:document atomically:YES encoding:NSUTF8StringEncoding error:NULL]);
     apple.document=MWAppleAttachment(folder,document.path,@"fixture.txt",@"text/plain",nil);
     assert(MWAppleAttachmentIsCurrent(apple.document));
+    checkVisibleWindow(owner,apple.document);
     tabs.selectedSegment=1;
     filter.stringValue=@"iMessage";
     [sheet changed:nil];
@@ -288,7 +424,52 @@ static void checkMixedHistory(MWAccount *owner) {
     assert([panel.dataSource previewPanel:(id)panel previewItemAtIndex:0]);
     assert([@"replaced" writeToURL:document atomically:YES encoding:NSUTF8StringEncoding error:NULL]);
     assert(![panel.dataSource previewPanel:(id)panel previewItemAtIndex:0]);
+    apple.photo=@{@"kind":@"text",@"text":@"[Photo]"};
+    tabs.selectedSegment=0;
+    [sheet changed:nil];
+    waitFor(^BOOL{ return idle() && ![[sheet valueForKey:@"more"] boolValue]; });
+    rows=[sheet valueForKey:@"rows"];
+    assert(rows.count==1 && ![sheet canLook] && [rows[0][@"appleFetch"][@"fixture"] boolValue]);
+    id missing=rows[0];
+    apple.changedGUID=YES;
+    apple.photo=MWTestPreviewContent(folder);
+    waitFor(^BOOL{ return [[sheet valueForKey:@"appleRounds"] integerValue]>0; });
+    assert(rows[0]==missing && sheet.pending.firstObject==missing);
+    apple.changedGUID=NO;
+    [sheet appleViewportChanged];
+    waitFor(^BOOL{ return rows[0]!=missing; });
+    assert(rows.count==1 && !rows[0][@"path"] && [rows[0][@"detail"] containsString:@"Preview only"]);
+    NSTableCellView *photo=[grid viewAtColumn:0 row:0 makeIfNecessary:YES];
+    waitFor(^BOOL{ return photo.imageView.image.size.height==160; });
+    NSMenu *menu=[sheet menuAtPoint:NSMakePoint(15,15)];
+    assert([menu itemAtIndex:0].enabled && ![menu itemAtIndex:1].enabled && [menu itemAtIndex:2].enabled);
+    puts("PASS shared Messages photo preview renders with Quick Look and no Save As for the missing original");
+    id preview=rows[0];
+    MWPhotoPreviewPanel *openPhoto=[[MWPhotoPreviewPanel alloc] initWithMessage:preview
+        loader:[sheet valueForKey:@"thumbnails"] screen:sheet.screen];
+    [sheet setValue:openPhoto forKey:@"photoPreview"];
+    NSString *texture=apple.photo[@"media"][@"path"];
+    assert([MWTestPhotoPreview() writeToFile:texture atomically:YES]);
+    NSURL *restored=[attachments URLByAppendingPathComponent:apple.photo[@"media"][@"appleOriginal"]];
+    apple.photo=MWAppleAttachment(folder,restored.path,@"Sample.heic",@"image/heic",@"public.heic");
+    assert(apple.photo && [apple.photo[@"media"][@"applePreview"] boolValue]);
+    [sheet appleViewportChanged];
+    waitFor(^BOOL{ return rows[0]!=preview; });
+    assert([sheet selectedItem]==0 && [sheet canLook] && !rows[0][@"path"] && [openPhoto.message isEqual:rows[0]]);
+    assert([NSFileManager.defaultManager createDirectoryAtURL:restored.URLByDeletingLastPathComponent
+                                withIntermediateDirectories:YES attributes:nil error:NULL]);
+    NSBitmapImageRep *pixels=[[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:4 pixelsHigh:4
+        bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
+    assert([[pixels representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToURL:restored atomically:YES]);
+    apple.photo=MWAppleAttachment(folder,restored.path,@"Sample.heic",@"image/heic",@"public.heic");
+    assert(apple.photo && !apple.photo[@"media"][@"applePreview"]);
+    // No click or focus change. A periodic check should promote the preview.
+    waitFor(^BOOL{ return [rows[0][@"path"] isEqual:apple.photo[@"media"][@"path"]]; });
+    assert([sheet selectedItem]==0 && [sheet canLook]);
+    assert([openPhoto.message isEqual:rows[0]] && [sheet valueForKey:@"photoPreview"]==openPhoto);
+    puts("PASS passive visible refresh rejects another GUID and promotes missing, updated preview and original in place");
     [sheet close];
+    assert(!sheet.pending.count && ![sheet valueForKey:@"appleCheck"] && ![sheet valueForKey:@"appleTimer"]);
     assert([NSFileManager.defaultManager removeItemAtURL:folder error:NULL]);
     puts("PASS Apple links, service search, document preview and replacement rejection");
 }
@@ -315,7 +496,7 @@ int main(void) {
         NSSearchField *filter=[sheet valueForKey:@"filter"];
         NSSegmentedControl *tabs=[sheet valueForKey:@"tabs"];
         waitFor(^BOOL{ return table.numberOfRows==100; });
-        assert(table.selectedRow==0);
+        assert(table.selectedRow==99);
         while ([[sheet valueForKey:@"more"] boolValue]) {
             [sheet readMore];
             waitFor(^BOOL{ return ![[sheet valueForKey:@"busy"] boolValue]; });
@@ -323,8 +504,8 @@ int main(void) {
         NSArray *rows=[sheet valueForKey:@"rows"];
         assert(rows.count==1240 && table.numberOfRows==1240);
         for (NSUInteger i=0;i<rows.count;i++) {
-            assert([rows[i][@"chat"] isEqual:i%2 ? other : mainChat]);
-            assert([rows[i][@"timestamp"] longLongValue]==1700000000-i/2);
+            assert([rows[i][@"chat"] isEqual:i%2 ? mainChat : other]);
+            assert([rows[i][@"timestamp"] longLongValue]==1699999381+i/2);
             assert(!rows[i][@"record"]);
         }
         filter.stringValue=@"needle";
@@ -341,21 +522,23 @@ int main(void) {
         tabs.selectedSegment=1;
         [sheet changed:nil];
         waitFor(^BOOL{ return table.numberOfRows==100; });
-        [sheet previewRow:99];
+        [sheet previewRow:0];
         assert(panel.visible && panel.currentController==sheet && panel.count==1 && panel.worksWhenModal);
         assert(!table.hiddenOrHasHiddenAncestor && !filter.hidden);
-        [panel key:124];
-        waitFor(^BOOL{ return table.numberOfRows==101 && table.selectedRow==100; });
-        assert(panel.count==2 && panel.currentPreviewItemIndex==1);
-        assert([[[panel.dataSource previewPanel:(id)panel previewItemAtIndex:1] previewItemURL].path isEqual:file.path]);
-        panel.currentPreviewItemIndex=0;
-        assert(table.selectedRow==99);
+        [panel key:123];
+        waitFor(^BOOL{ return table.numberOfRows==101 && table.selectedRow==0; });
+        assert(panel.count==2 && panel.currentPreviewItemIndex==0);
+        assert([[[panel.dataSource previewPanel:(id)panel previewItemAtIndex:0] previewItemURL].path isEqual:file.path]);
+        panel.currentPreviewItemIndex=1;
+        assert(table.selectedRow==1);
+        [panel key:126];
+        assert(table.selectedRow==0);
         [panel key:125];
-        assert(table.selectedRow==100);
+        assert(table.selectedRow==1);
         [panel key:53];
-        assert(!panel.visible && !panel.dataSource && !panel.delegate && !panel.currentController && table.selectedRow==100);
-        [sheet previewRow:100];
-        assert(panel.visible && panel.currentPreviewItemIndex==1);
+        assert(!panel.visible && !panel.dataSource && !panel.delegate && !panel.currentController && table.selectedRow==1);
+        [sheet previewRow:0];
+        assert(panel.visible && panel.currentPreviewItemIndex==0);
         panel.inFullScreenMode=YES;
         [sheet close];
         assert(!panel.visible && !panel.inFullScreenMode && !panel.dataSource && !panel.delegate && !panel.worksWhenModal);

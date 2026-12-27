@@ -10,6 +10,7 @@
 #import "MWDemo.h"
 #import "mw.h"
 #import "MWArchiveReader.h"
+#import "MWAppleDownloads.h"
 #import <sys/stat.h>
 #import <QuartzCore/QuartzCore.h>
 @implementation MWAccount
@@ -333,7 +334,7 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
     Add(_field,@[_placeholder,_entry,_record,_send]);
     Add(_editor,@[_plus,_field,_emoji,_replyLabel,_cancel]);
     [self buildChatSearch];
-    Add(_conversation,@[_header,_transcript,_chatResults,_editor,_empty,_new]);
+    Add(_conversation,@[_header,_transcript,_editor,_empty,_chatSearch,_chatResults,_new]);
 }
 - (void)layout:(CGFloat)width height:(CGFloat)h {
     CGFloat side=MIN(348,MAX(286,round(width*.24)));
@@ -376,7 +377,8 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
     MWPlace(_more,(w-cardWidth)/2,1,cardWidth,cardHeight+33);
     MWPlace(_video,w-44,4,37,37);
     CGFloat searchWidth=MIN(282,floor(w/2)-86);
-    MWPlace(_chatSearch,w-51-searchWidth,5,searchWidth,28);
+    if (_store.selection) MWPlace(_chatSearch,w-51-searchWidth,5,searchWidth,28);
+    else MWPlace(_chatSearch,w-294,7,282,28);
     // Measure at the final width, including TextKit's extra fragment for
     // a trailing Return. AppKit's automatic scroller can appear for a
     // one-point rounding difference even on an empty draft.
@@ -406,7 +408,10 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
     CGFloat dock=!_chatResults.hidden && w>=800 ? MIN(350,floor(w*.38)) : 0;
     CGFloat above=!_chatResults.hidden && !dock ? MIN(245,floor(body*.45)) : 0;
     MWPlace(_transcript,0,headerHeight+above,w-dock,body-above);
-    if (!_chatResults.hidden) MWPlace(_chatResults,dock?w-dock:0,headerHeight,dock?:w,dock?body:above);
+    if (!_chatResults.hidden) {
+        if (_store.selection) MWPlace(_chatResults,dock?w-dock:0,headerHeight,dock?:w,dock?body:above);
+        else MWPlace(_chatResults,0,44,w,h-44);
+    }
     CGFloat fieldHeight=th+8;
     MWPlace(_field,48,extra+9,fieldWidth,fieldHeight);
     _field.radius=MIN(20,fieldHeight/2);
@@ -631,7 +636,7 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
     NSString *jid=_store.selection;
     BOOL changed=![_shownChat isEqual:jid] && (_shownChat || jid);
     if (changed) {
-        [self resetChatSearch];
+        if (!_searchAllChats || !_chatSearch.stringValue.length) [self resetChatSearch];
         [self dismissDetails];
         [self parkAttachments];
         _shownChat=jid; _root.needsLayout=YES;
@@ -639,7 +644,10 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
         [self resetComposer]; [self setComposerText:jid ? _store.drafts[jid] : @""]; [self restoreAttachments];
     }
     _empty.hidden=jid!=nil;
-    if (!jid) { [self resetYearHistory]; [self resetMessagesSession]; [_transcript showMessages:@[] chat:@""]; return; }
+    if (!jid) {
+        [self resetYearHistory]; [self resetMessagesSession]; [_transcript showMessages:@[] chat:@""];
+        [self updateChatSearch]; return;
+    }
     MWRow *c=_store.chats[jid];
     _transcript.voiceSpeed=[c[@"voice_speed"] floatValue] ?: 1;
     [_avatar update:c path:_store.avatars[jid]];
@@ -704,8 +712,13 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
         BOOL typing=[t isEqual:@"Typing"] && chat;
         NSString *priorActivity=typing ? s.activity[chat] : nil;
         NSString *previousState=s.link[@"state"];
+        // An unlink clears the account ID in the store. Handle it while
+        // consent can still be matched to the correct account, even mid-purge.
+        BOOL endsLink=[t isEqual:@"AccountRemoved"] || ([t isEqual:@"Link"] &&
+            [@[@"LoggedOut",@"Unlinked"] containsObject:e[@"state"]]);
+        if (endsLink && a==_active && !_demo) [self spotlightEvent:e];
         [s apply:e];
-        if (a==_active && _spotSession) [self spotlightEvent:e];
+        if (!endsLink && a==_active && _spotSession) [self spotlightEvent:e];
         BOOL autoMedia=([t isEqual:@"Media"] || [t isEqual:@"Motion"] || [t isEqual:@"Link"] || [t isEqual:@"StorageStats"]) && [self mediaEvent:e account:a];
         // QR rotations and phone-code responses reuse Unlinked. Do not
         // close a user's sheet or discard a pairing error on every refresh.
@@ -815,6 +828,7 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
             continue;
         }
         if (a!=_active || _locked) continue;
+        if ([t isEqual:@"Media"] && e[@"path"] && !e[@"card"]) [self refreshBackupMedia:e];
         if (_yearHistory.linkedChats.count) {
             NSString *source=chat;
             if (!source && [e[@"item"] isKindOfClass:NSDictionary.class])
@@ -1015,7 +1029,10 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
 - (void)find:(id)sender {
     if (_locked || !_cover.hidden) return;
     NSSearchField *field=_search;
-    if ([sender tag]==1 && _store.selection) field=_chatSearch;
+    if ([sender tag]==2 || ([sender tag]==1 && _store.selection)) {
+        [self setSearchAllChats:[sender tag]==2];
+        field=_chatSearch;
+    }
     else { _collapsed=NO; [self updateSidebar]; _table.searchCursor=0; }
     [_window makeFirstResponder:field]; [field selectText:nil];
 }
@@ -1116,6 +1133,7 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
 int main(int argc, const char **argv) {
     @autoreleasepool {
 #if !MW_DEMO && !MW_BRIDGE_TEST
+        if (argc==2 && !strcmp(argv[1],"--messages-attachment")) return MWAppleDownloadWorker();
         if (argc==2 && !strcmp(argv[1],"--check-archive-reader")) return MWVerifyArchiveReader() ? 0 : 1;
         // Only the signed app opts into authenticated XPC. Never fall back
         // to asking again from the main executable after a refused read.

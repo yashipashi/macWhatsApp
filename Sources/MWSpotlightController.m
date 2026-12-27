@@ -25,7 +25,6 @@ static NSString *const Removal=@"SpotlightRemovalPending";
 @implementation MWSpotlightSession
 - (instancetype)init {
     if ((self=[super init])) {
-        _writer=[MWSpotlight new];
         _dirty=[NSMutableDictionary dictionary]; _activity=[NSMutableDictionary dictionary];
     }
     return self;
@@ -49,6 +48,19 @@ static BOOL Eligible(MWStore *store, NSString *jid) {
         [store.chats[jid][@"ephemeral_expiration"] longLongValue]<=0;
 }
 
+// Never surface arbitrary error text or metadata from a private index.
+static NSString *RemovalStatus(NSError *error) {
+    if ([error.domain isEqual:NSPOSIXErrorDomain] && error.code==ETIMEDOUT)
+        return MWL(@"Removal pending · Spotlight timed out");
+    NSString *reason=@"Removal pending · Spotlight error {code}";
+    if ([error.domain isEqual:CSIndexErrorDomain]) {
+        if (error.code==CSIndexErrorCodeRemoteConnectionError) reason=@"Removal pending · Connection failed ({code})";
+        if (error.code==CSIndexErrorCodeIndexUnavailableError) reason=@"Removal pending · Index unavailable ({code})";
+        if (error.code==CSIndexErrorCodeIndexingUnsupported) reason=@"Removal pending · Unsupported ({code})";
+    }
+    return MWLFill(reason,@{@"code":@(error.code).stringValue});
+}
+
 @implementation MWApp (Spotlight)
 - (NSString *)spotlightOwner {
     NSString *account=_store.me[@"id"];
@@ -57,8 +69,8 @@ static BOOL Eligible(MWStore *store, NSString *jid) {
 - (void)refreshSpotlightStatus {
     if (!_spotStatus) return;
     BOOL enabled=!_demo && [[self spotlightOwner] isEqual:[Prefs stringForKey:Enabled]];
-    _spotStatus.stringValue=_spotSession.status ?: (enabled ? MWL(@"Waiting for chat history") :
-        (!_demo && [Prefs boolForKey:Removal]) ? MWL(@"Removing search results…") : MWL(@"History search is off"));
+    _spotStatus.stringValue=_spotRemovalError ?: (_spotRemoving ? MWL(@"Removing search results…") :
+        _spotSession.status ?: (enabled ? MWL(@"Waiting for chat history") : MWL(@"History search is off")));
     _spotStatus.toolTip=_spotStatus.stringValue;
 }
 - (void)spotlightSettings:(id)sender {
@@ -69,13 +81,18 @@ static BOOL Eligible(MWStore *store, NSString *jid) {
     NSAlert *alert=[NSAlert new];
     alert.messageText=on ? MWL(@"Chat history in Spotlight") : MWL(@"Show chats in Spotlight?");
     alert.informativeText=MWL(@"Spotlight stores a separate copy of message text, contact names and attachment names from this account and its linked histories. Anyone using your Mac login can see matches, even when macWhatsApp is closed. Locked and disappearing chats are excluded. Turning this off removes the index.");
+    if (_spotRemovalError) alert.informativeText=[NSString stringWithFormat:@"%@\n%@\n\n%@",_spotRemovalError,
+        MWL(@"Old results may still appear in Spotlight. Retry removal to clear them before indexing resumes."),alert.informativeText];
     [alert addButtonWithTitle:MWL(on?@"Turn Off":@"Enable Spotlight")];
     [alert addButtonWithTitle:MWL(@"Cancel")];
-    if (on) [alert addButtonWithTitle:MWL(@"Rebuild Index")];
-    else if ([Prefs boolForKey:Removal]) [alert addButtonWithTitle:MWL(@"Retry Removal")];
+    BOOL retry=[Prefs boolForKey:Removal];
+    if (retry) [alert addButtonWithTitle:MWL(@"Retry Removal")].enabled=!_spotRemoving;
+    else if (on) [alert addButtonWithTitle:MWL(@"Rebuild Index")];
     [alert beginSheetModalForWindow:_preferences completionHandler:^(NSModalResponse response) {
         if (self->_locked || !self->_cover.hidden || ![owner isEqual:[self spotlightOwner]]) return;
-        if ((response==NSAlertFirstButtonReturn && on) || (response==NSAlertThirdButtonReturn && !on)) {
+        if (response==NSAlertThirdButtonReturn && retry) {
+            if ([Prefs boolForKey:Removal]) [self forgetSpotlight];
+        } else if (response==NSAlertFirstButtonReturn && on) {
             [Prefs setBool:YES forKey:Removal];
             [Prefs removeObjectForKey:Enabled];
             self->_spotPending=nil;
@@ -83,7 +100,7 @@ static BOOL Eligible(MWStore *store, NSString *jid) {
         } else if ((response==NSAlertFirstButtonReturn && !on) || (on && response==NSAlertThirdButtonReturn)) {
             if (![MWSpotlight isAvailable]) { [self toast:MWL(@"Spotlight indexing is unavailable on this Mac.")]; return; }
             [Prefs setObject:owner forKey:Enabled];
-            [self stopSpotlight]; [self updateSpotlight];
+            [self forgetSpotlight];
         }
         [self refreshSpotlightStatus];
     }];
@@ -93,19 +110,31 @@ static BOOL Eligible(MWStore *store, NSString *jid) {
 }
 - (void)forgetSpotlight {
     if (_demo || (!_spotSession && ![Prefs objectForKey:Enabled] && ![Prefs objectForKey:Removal])) return;
-    MWSpotlight *writer=_spotSession.writer ?: [MWSpotlight new];
     [self stopSpotlight];
+    if (_spotRemoving) return;
+    _spotRemoving=YES;
+    _spotRemovalError=nil;
     [Prefs setBool:YES forKey:Removal];
-    [writer purge:^(BOOL ok) {
-        if (ok) [Prefs removeObjectForKey:Removal];
+    [self refreshSpotlightStatus];
+    if (!_spotWriter) _spotWriter=[MWSpotlight new];
+    [_spotWriter purge:^(NSError *failure) {
+        self->_spotRemoving=NO;
+        if (failure) {
+            self->_spotRemovalError=RemovalStatus(failure);
+            if (!self->_locked && self->_cover.hidden)
+                [self toast:MWL(@"Spotlight removal pending. See Settings → Privacy → Spotlight.")];
+        } else {
+            [Prefs removeObjectForKey:Removal];
+            // Re-evaluate opt-in, active account and lock after the asynchronous
+            // removal. Never resume using the previous account's snapshot.
+            [self updateSpotlight];
+        }
         [self refreshSpotlightStatus];
-        if (!ok && !self->_locked && self->_cover.hidden)
-            [self toast:MWL(@"Spotlight could not remove the index. Retry in Settings → Privacy.")];
     }];
 }
 - (void)rebuildSpotlight {
     if (!_spotSession) return;
-    [self forgetSpotlight]; [self updateSpotlight];
+    [self forgetSpotlight];
 }
 - (void)refreshIndexedChats:(MWSpotlightSession *)session {
     if (session!=_spotSession || !session.lookup || !session.dirty.count || session.flush || session.failed) return;
@@ -183,7 +212,11 @@ static BOOL Eligible(MWStore *store, NSString *jid) {
                     MWSpotlightSession *job=pending;
                     if (!owner || !job || owner->_spotSession!=job) return;
                     job.failed=[progress[@"failed"] boolValue];
-                    if (job.failed) job.status=MWL(@"Indexing interrupted · Rebuild Index");
+                    if (progress[@"removalFailure"]) {
+                        [Prefs setBool:YES forKey:Removal];
+                        owner->_spotRemovalError=RemovalStatus(progress[@"removalFailure"]);
+                        [owner stopSpotlight];
+                    } else if (job.failed) job.status=MWL(@"Indexing interrupted · Rebuild Index");
                     else {
                         NSString *value=[NSNumberFormatter localizedStringFromNumber:progress[@"indexed"] numberStyle:NSNumberFormatterDecimalStyle];
                         job.status=[progress[@"done"] boolValue] ? MWLFill(@"Up to date · {n} items in last update",@{@"n":value}) :
@@ -203,9 +236,11 @@ static BOOL Eligible(MWStore *store, NSString *jid) {
     NSString *enabled=[Prefs stringForKey:Enabled];
     BOOL allowed=enabled && !_locked && _cover.hidden && [enabled isEqual:[self spotlightOwner]];
     if (_spotSession && (!allowed || ![_spotSession.owner isEqual:enabled])) [self forgetSpotlight];
-    if (!allowed || !_store.chats.count) return;
+    if (!allowed || !_store.chats.count || _spotRemoving || [Prefs boolForKey:Removal]) return;
     if (!_spotSession) {
+        if (!_spotWriter) { [self forgetSpotlight]; return; }
         MWSpotlightSession *session=_spotSession=[MWSpotlightSession new];
+        session.writer=_spotWriter;
         session.owner=enabled;
         session.status=MWL(@"Preparing chat history…");
         [self refreshSpotlightStatus];
@@ -219,12 +254,14 @@ static BOOL Eligible(MWStore *store, NSString *jid) {
 }
 - (void)spotlightEvent:(NSDictionary *)event {
     MWSpotlightSession *session=_spotSession;
-    if (!session) return;
     NSString *type=event[@"type"];
     if ([type isEqual:@"AccountRemoved"] || ([type isEqual:@"Link"] &&
         [@[@"LoggedOut",@"Unlinked"] containsObject:event[@"state"]])) {
+        if (!session && ![[self spotlightOwner] isEqual:[Prefs stringForKey:Enabled]]) return;
+        [Prefs setBool:YES forKey:Removal];
         [Prefs removeObjectForKey:Enabled]; _spotPending=nil; [self forgetSpotlight]; return;
     }
+    if (!session) return;
     if ([type isEqual:@"ChatRemoved"] || [type isEqual:@"ChatCleared"] || [type isEqual:@"BlocklistMapped"]) {
         [self rebuildSpotlight]; return;
     }

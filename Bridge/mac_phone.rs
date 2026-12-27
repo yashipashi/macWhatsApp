@@ -1,8 +1,11 @@
 //! Local history queries and iPhone snapshot ingestion on the owner of the
 //! encrypted archive as wireless history. No network send or read callbacks.
-use super::{Content, Delivery, Media, Message, Worker};
+use super::{BaseMessage, Content, Delivery, Media, Message, Worker, wa};
 use serde_json::{Value, json};
 use std::{collections::HashSet, fs, os::unix::fs::DirBuilderExt, path::Path};
+use whatsapp_rust::prelude::MessageExt;
+use whatsapp_rust::wacore::download::Downloadable;
+use whatsapp_rust::waproto::protobuf::Message as _;
 
 fn field<'a>(row: &'a Value, key: &str) -> &'a str {
     row[key].as_str().unwrap_or_default()
@@ -138,6 +141,60 @@ fn body(row: &Value, media: Option<Media>) -> Content {
     }
 }
 
+// A later wireless copy can contribute a protocol payload to a backup row.
+// Only accept ordinary media of that exact kind. Never unwrap a view-once,
+// disappearing or edited payload to find something that looks downloadable.
+fn backup_retry(content: &Content, raw: &[u8]) -> bool {
+    let Ok(message) = wa::Message::decode_from_slice(raw) else {
+        return false;
+    };
+    if !std::ptr::eq(&message, message.base_message())
+        || message.is_view_once()
+        || message.get_ephemeral_expiration().unwrap_or_default() > 0
+        || super::context_of(&message).and_then(|info| info.expiration).unwrap_or_default() > 0
+        || message.protocol_message.is_set()
+        || message.interactive_message.is_set()
+        || message.template_message.is_set()
+    {
+        return false;
+    }
+    let media: &dyn Downloadable = if let Some(image) = message.image_message.as_option() {
+        if !matches_kind(content, "image") || image.view_once == Some(true) {
+            return false;
+        }
+        image
+    } else if let Some(video) = message.video_message.as_option().or(message.ptv_message.as_option()) {
+        if !matches_kind(content, "video") || video.view_once == Some(true) {
+            return false;
+        }
+        video
+    } else if let Some(audio) = message.audio_message.as_option() {
+        if !matches_kind(content, "audio") || audio.view_once == Some(true) {
+            return false;
+        }
+        audio
+    } else if let Some(document) = message.document_message.as_option() {
+        if !matches_kind(content, "document") {
+            return false;
+        }
+        document
+    } else if let Some(sticker) = message.sticker_message.as_option() {
+        if !matches_kind(content, "sticker") {
+            return false;
+        }
+        sticker
+    } else {
+        return false;
+    };
+    media.direct_path().is_some_and(|path| {
+        path.starts_with('/') && !path.starts_with("//") && path.len() > 1
+            && !path.chars().any(char::is_control)
+    }) && media.media_key().is_some_and(|key| key.len() == 32)
+        && media.file_sha256().is_some_and(|hash| hash.len() == 32)
+        && media.file_enc_sha256().is_some_and(|hash| hash.len() == 32)
+        && media.file_length().is_some_and(|size| size > 0)
+}
+
 impl Worker {
     pub(super) fn mac_phone_request(&mut self, request: Value) -> Value {
         let op = field(&request, "op");
@@ -156,7 +213,7 @@ impl Worker {
         if op == "begin" {
             return json!({"session":self.account_session});
         }
-        if matches!(op, "historyBounds" | "historyPage" | "sharedPage") {
+        if matches!(op, "historyBounds" | "historyPage" | "sharedPage" | "backupMediaCheck") {
             return self
                 .mac_history_request(&request)
                 .unwrap_or_else(|_| json!({"error":"archive"}));
@@ -196,6 +253,9 @@ impl Worker {
         if self.archive.mac_phone_protected(chat)? {
             return Ok(json!({"error":"privacy"}));
         }
+        if field(request, "op") == "backupMediaCheck" {
+            return self.mac_backup_media_check(chat, field(request, "message"));
+        }
         if field(request, "op") == "historyBounds" {
             let (first, last) = self.archive.mac_history_bounds(chat)?;
             return Ok(json!({"first":first,"last":last}));
@@ -225,6 +285,40 @@ impl Worker {
             .map(|m| crate::mac_bridge::serialize_message(m, search))
             .collect();
         Ok(json!({"messages":rows,"more":more}))
+    }
+
+    fn mac_backup_media_check(&self, chat: &str, id: &str) -> crate::archive::Result<Value> {
+        if !valid_contact(chat, true) || self.canonical_str(chat) != chat
+            || id.is_empty() || id.len() > 256 || id.starts_with("zapfast-")
+            || id.chars().any(char::is_control)
+        {
+            return Ok(json!({"error":"format"}));
+        }
+        if self.archive.ephemeral_expiration(chat)?.unwrap_or_default() > 0
+            || self.archive.message_removed(chat, id)?
+        {
+            return Ok(json!({"error":"privacy"}));
+        }
+        let Some(mut row) = self.archive.message(chat, id)? else {
+            return Ok(json!({"error":"missing"}));
+        };
+        if self.archive.removal_point(chat)?.is_some_and(|end| row.timestamp <= end) {
+            return Ok(json!({"error":"privacy"}));
+        }
+        let Some(media) = row.content.media() else {
+            return Ok(json!({"error":"ineligible"}));
+        };
+        if media.mime != "application/x-mw-backup" {
+            return Ok(json!({"error":"ineligible"}));
+        }
+        if media.path.as_ref().is_some_and(|path| {
+            path.is_absolute() && fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0)
+        }) {
+            self.polish(&mut row);
+            return Ok(json!({"available":true,"item":crate::mac_bridge::serialize_message(row, false)}));
+        }
+        let retry = self.archive.raw(chat, id)?.is_some_and(|raw| backup_retry(&row.content, &raw));
+        Ok(json!({"retry":retry}))
     }
 
     fn mac_shared_request(
@@ -423,6 +517,69 @@ mod tests {
     use crate::archive::Archive;
     fn row(id: &str) -> Value {
         json!({"id":id,"kind":"text","title":"Sample","chat":PEER,"text":"שלום","fromMe":false,"ts":1700000000})
+    }
+
+    #[test]
+    fn backup_media_check_is_local_and_scoped_to_one_authorized_message() {
+        use whatsapp_rust::prelude::MessageField;
+        let (mut w, events, _, _) = worker();
+        w.chat_export.allowed = true;
+        let mut photo = row("photo");
+        photo["kind"] = json!("image");
+        w.mac_phone_page(&[photo, row("text")], true).unwrap();
+        let request = json!({"op":"backupMediaCheck","account":w.me(),"session":0,
+            "chat":PEER,"message":"photo"});
+        assert_eq!(w.mac_phone_request(request.clone()), json!({"retry":false}));
+        let stored = w.archive.message(PEER, "photo").unwrap().unwrap();
+        let dto = crate::mac_bridge::serialize_message(stored.clone(), false);
+        assert_eq!(dto["backupMissing"], true);
+        assert_eq!(dto["content"]["kind"], "text");
+        let mut wrong = request.clone();
+        wrong["message"] = json!("text");
+        assert_eq!(w.mac_phone_request(wrong)["error"], "ineligible");
+
+        // Simulate a later duplicate contributing a complete wireless payload.
+        let mut image = wa::message::ImageMessage::default();
+        image.direct_path = Some("/synthetic/photo".into());
+        image.file_length = Some(4096);
+        image.media_key = Some(vec![7; 32]);
+        image.file_sha256 = Some(vec![8; 32]);
+        image.file_enc_sha256 = Some(vec![9; 32]);
+        let mut envelope = wa::Message::default();
+        envelope.image_message = MessageField::some(image.clone());
+        w.archive.insert_message(&stored, Some(&envelope.encode_to_vec())).unwrap();
+        assert_eq!(w.mac_phone_request(request.clone()), json!({"retry":true}));
+        let other = body(&json!({"kind":"audio"}), None);
+        assert!(!backup_retry(&other, &envelope.encode_to_vec()));
+        image.view_once = Some(true);
+        envelope.image_message = MessageField::some(image.clone());
+        assert!(!backup_retry(&stored.content, &envelope.encode_to_vec()));
+        image.view_once = None;
+        let mut context = wa::ContextInfo::default();
+        context.expiration = Some(3600);
+        image.context_info = MessageField::some(context);
+        envelope.image_message = MessageField::some(image);
+        assert!(!backup_retry(&stored.content, &envelope.encode_to_vec()));
+
+        w.archive.set_locked(PEER, true).unwrap();
+        assert_eq!(w.mac_phone_request(request.clone())["error"], "privacy");
+        w.archive.set_locked(PEER, false).unwrap();
+        w.archive.set_ephemeral(PEER, 60, 10).unwrap();
+        assert_eq!(w.mac_phone_request(request.clone())["error"], "privacy");
+        w.archive.set_ephemeral(PEER, 0, 20).unwrap();
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        fs::write(tmp.path(), b"restored").unwrap();
+        w.archive.set_media_path(PEER, "photo", tmp.path()).unwrap();
+        let result = w.mac_phone_request(request.clone());
+        assert_eq!(result["available"], true);
+        assert_eq!(result["item"]["id"], "photo");
+        assert_eq!(result["item"]["content"]["kind"], "image");
+        assert!(result["item"].get("backupMissing").is_none());
+        w.archive.delete_message(PEER, "photo").unwrap();
+        assert!(w.mac_phone_request(request.clone())["error"].is_string());
+        w.account_session += 1;
+        assert_eq!(w.mac_phone_request(request)["error"], "account");
+        assert!(events.try_recv().is_err());
     }
 
     #[test]

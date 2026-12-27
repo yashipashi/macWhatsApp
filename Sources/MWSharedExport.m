@@ -46,7 +46,8 @@ static int CopyAttachment(NSDictionary *item, int output, const struct stat *exi
     NSDictionary *apple=item[@"appleContent"];
     if (apple || [item[@"apple"] boolValue] || [item[@"id"] hasPrefix:@"apple:"]) {
         apple=apple ?: item[@"content"];
-        if (![apple isKindOfClass:NSDictionary.class] || !MWAppleAttachmentIsCurrent(apple) ||
+        if (![apple isKindOfClass:NSDictionary.class] || [apple[@"media"][@"applePreview"] boolValue] ||
+            !MWAppleAttachmentIsCurrent(apple) ||
             ![path isEqual:apple[@"media"][@"path"]]) return ESTALE;
     }
     int input=open(path.fileSystemRepresentation,O_RDONLY|O_NONBLOCK|O_CLOEXEC|(apple ? O_NOFOLLOW_ANY : O_NOFOLLOW));

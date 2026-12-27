@@ -1,6 +1,8 @@
 #import "MWSpotlightSources.h"
 #import "MWAppleContacts.h"
 #import "MWLinkedChats.h"
+#import "MWSpotlight.h"
+#import <CoreSpotlight/CoreSpotlight.h>
 #import <assert.h>
 #import <sqlite3.h>
 
@@ -14,6 +16,18 @@
 @end
 @implementation TestCover
 - (BOOL)isHidden { return YES; }
+@end
+
+@interface TestWriter : NSObject
+@property NSUInteger purges;
+@property (copy) void (^reply)(NSError *);
+@end
+@implementation TestWriter
+- (void)cancel {}
+- (void)purge:(void (^)(NSError *))done {
+    _purges++;
+    self.reply=done;
+}
 @end
 
 static void sql(sqlite3 *db, const char *text) {
@@ -50,6 +64,37 @@ static void bulkMatches(void) {
 }
 
 @implementation MWApp
+- (void)toast:(NSString *)message { assert([message containsString:@"Spotlight"]); }
+- (void)testRemoval {
+    // The standalone test executable has its own defaults domain.
+    NSString *pending=@"SpotlightRemovalPending", *enabled=@"SpotlightHistoryOwner";
+    NSString *owner=MWLinkID(_store.me[@"id"],_active.uid);
+    TestWriter *writer=[TestWriter new];
+    _spotWriter=(id)writer;
+    [Prefs setObject:owner forKey:enabled];
+    [self forgetSpotlight];
+    [self updateSpotlight];
+    [self forgetSpotlight];
+    assert(_spotRemoving && !_spotSession && writer.purges==1 && [Prefs boolForKey:pending]);
+    writer.reply([NSError errorWithDomain:CSIndexErrorDomain code:CSIndexErrorCodeRemoteConnectionError userInfo:nil]);
+    [self updateSpotlight];
+    assert(!_spotRemoving && !_spotSession && [_spotRemovalError containsString:@"-1003"] &&
+           [Prefs boolForKey:pending] && writer.purges==1);
+    [self forgetSpotlight];
+    _locked=YES;
+    writer.reply(nil);
+    assert(!_spotSession && !_spotRemovalError && ![Prefs boolForKey:pending]);
+    _locked=NO;
+    [self updateSpotlight];
+    assert(_spotSession && writer.purges==2);
+    [self forgetSpotlight];
+    [self spotlightEvent:@{@"type":@"Link",@"state":@"LoggedOut"}];
+    assert(![Prefs objectForKey:enabled] && [Prefs boolForKey:pending] && writer.purges==3);
+    writer.reply(nil);
+    writer.reply=nil;
+    assert(!_spotSession && ![Prefs boolForKey:pending]);
+    puts("PASS Spotlight pending removal, retry on lock, consent revocation during cleanup and no stale restart");
+}
 - (void)testSources:(NSURL *)folder db:(sqlite3 *)db {
     NSString *uid=NSUUID.UUID.UUIDString;
     NSString *owner=@"12025550100@s.whatsapp.net", *a=@"12025550123@s.whatsapp.net";
@@ -83,6 +128,10 @@ static void bulkMatches(void) {
     MWSpotlightSources *cancel=self.spotlightSources;
     assert(![cancel resolve:^BOOL{ return YES; }] && !cancel.chats.count);
     MWSpotlightSources *snapshot=resolve(self.spotlightSources);
+    MWSpotlightSources *search=resolve(self.allChatSearchSources);
+    assert(search.chats.count==6 && ![[search.chats valueForKey:@"chat"] containsObject:hidden]);
+    assert([search appleForChat:a] && ![search appleForChat:alias] && ![search appleForChat:hidden]);
+    assert([[[search appleForChat:a] pageAt:INT64_MAX older:YES cursor:nil limit:10 error:NULL][@"messages"] count]==3);
     assert(snapshot.chats.count==5 && [snapshot.chats.firstObject[@"chat"] isEqual:a]);
     for (NSDictionary *row in snapshot.chats) {
         NSString *jid=row[@"chat"];
@@ -107,6 +156,7 @@ static void bulkMatches(void) {
            "INSERT INTO chat_handle_join VALUES(7,7);");
     assert(!snapshot.appleRevisions);
     [Prefs setObject:@{MWLinkID(owner,a):@{MWLinkID(owner,alias):@NO}} forKey:linksKey];
+    assert(!search.isCurrent);
     assert(!snapshot.isCurrent && ![snapshot appleForChat:a]);
     snapshot=resolve(self.spotlightSources);
     for (NSDictionary *row in snapshot.chats) assert([row[@"primary"] isEqual:row[@"chat"]]);
@@ -122,6 +172,7 @@ static void bulkMatches(void) {
     snapshot=resolve(self.spotlightSources);
     assert(snapshot.chats.count==5 && !snapshot.appleRevisions && ![snapshot appleForChat:a]);
     [Prefs removeObjectForKey:configKey];
+    [self testRemoval];
 }
 @end
 

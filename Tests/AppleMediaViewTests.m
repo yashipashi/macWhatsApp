@@ -3,6 +3,7 @@
 #import "MWTranscript.h"
 #import "MWThumbnails.h"
 #import "MWAppleAttachment.h"
+#import "ApplePreviewFixture.h"
 #import <assert.h>
 
 @interface MWTranscript (MediaTests)
@@ -93,6 +94,60 @@ int main(void) { @autoreleasepool {
     [view setValue:voice forKey:@"appleAudio"];
     [view showMessages:@[] chat:@"account/test"];
     assert(![view valueForKey:@"previewItems"] && ![view valueForKey:@"audioMessage"]);
+
+    // Rendering a cached image must never expose the internal texture as a
+    // regular file, either directly or when browsing the adjacent original.
+    NSMutableDictionary *content=MWTestPreviewContent(root).mutableCopy;
+    content[@"caption"]=@"Sample caption";
+    NSMutableDictionary *preview=row(@"cached",content.copy).mutableCopy;
+    NSString *uuid=NSUUID.UUID.UUIDString;
+    preview[@"appleGUID"]=uuid;
+    assert([MWMessagesURL(preview).absoluteString isEqual:[@"sms://open?message-guid=" stringByAppendingString:uuid]]);
+    assert(!MWMessagesURL(@{@"appleGUID":uuid}));
+    assert(!MWMessagesURL(@{@"apple":@YES,@"appleGUID":@"bad&body=bad"}));
+    [view showMessages:@[preview,row(@"other",MWAppleAttachment(root,file.path,nil,nil,nil))] chat:@"account/test"];
+    [view layoutSubtreeIfNeeded];
+    NSView *cached=cell(0);
+    NSImageView *thumbnail=[cached valueForKey:@"poster"];
+    waitForThumbnails(loader);
+    assert(thumbnail.image.size.width==120 && thumbnail.image.size.height==160);
+    assert([cached.accessibilityLabel containsString:@"Preview only"] && [cached.accessibilityLabel containsString:@"Sample caption"]);
+    assert([[[cached valueForKey:@"entry"] valueForKey:@"extraTitle"] isEqual:@"Open in Messages"]);
+    NSArray *options=[[cached valueForKey:@"actions"] itemArray];
+    assert(([[options valueForKeyPath:@"representedObject.action"] isEqual:@[@"copy",@"quickLook",@"openMessages"]]));
+    assert(![view previewItemsForRow:0].count && [view previewItemsForRow:1].count==1);
+    MWPhotoPreviewPanel *panel=[[MWPhotoPreviewPanel alloc] initWithMessage:preview loader:loader screen:window.screen];
+    [view setValue:panel forKey:@"viewer"];
+    waitForThumbnails(loader);
+    NSImageView *full=(NSImageView *)panel.contentView;
+    assert(full.image==thumbnail.image);
+    [view showMessages:@[] chat:@"account/test"];
+    assert(!full.image && ![view valueForKey:@"viewer"]);
+    puts("PASS Messages preview thumbnail, caption, original-only gallery, in-memory viewer and disconnect");
+
+    // A cached video still is an image until the actual movie arrives.
+    NSMutableDictionary *stillMedia=[content[@"media"] mutableCopy];
+    stillMedia[@"appleVideoPoster"]=@YES;
+    content[@"media"]=stillMedia.copy;
+    NSDictionary *still=row(@"movie",content.copy);
+    [view showMessages:@[still] chat:@"account/test"];
+    [view layoutSubtreeIfNeeded];
+    NSView *stillCell=cell(0);
+    NSImageView *poster=[stillCell valueForKey:@"poster"];
+    assert([stillCell.accessibilityLabel containsString:@"Video still"] && [poster.accessibilityLabel isEqual:@"Video still"]);
+    assert(![stillCell valueForKey:@"playButton"] && ![view previewItemsForRow:0].count);
+    panel=[[MWPhotoPreviewPanel alloc] initWithMessage:still loader:loader screen:window.screen];
+    [view setValue:panel forKey:@"viewer"];
+    waitForThumbnails(loader);
+    assert([panel.title isEqual:@"Video still"] && [panel.subtitle containsString:@"video"]);
+    assert(((NSImageView *)panel.contentView).image && ![poster valueForKey:@"path"]);
+    [view showMessages:@[row(@"movie",clip)] chat:@"account/test"];
+    [view layoutSubtreeIfNeeded];
+    assert(!panel.message && ![view valueForKey:@"viewer"]);
+    assert([cell(0) valueForKey:@"playButton"] && ![cell(0) valueForKey:@"movie"] && [view previewItemsForRow:0].count==1);
+    waitForThumbnails(loader);
+    [view showMessages:@[] chat:@"account/test"];
+    puts("PASS Messages video still, preview-only panel and restored movie without autoplay");
     [loader reset];
     assert([fm removeItemAtURL:root error:NULL]);
     puts("PASS Messages portrait thumbnail, read-only controls, Maps, unavailable file, gallery, stale file and disconnect");

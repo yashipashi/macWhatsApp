@@ -7,6 +7,7 @@
 #import <fcntl.h>
 #import <unistd.h>
 #import <errno.h>
+#import <sqlite3.h>
 
 static BOOL PlainPath(NSString *path) {
     return [path isKindOfClass:NSString.class] && path.length && path.length<PATH_MAX &&
@@ -48,7 +49,7 @@ static NSString *RelativePath(NSString *root, NSString *folder, NSString *raw) {
 static int Denied(int error, NSString **reason) {
     if (reason) {
         if (error==EPERM || error==EACCES) *reason=@"Access to the local attachment was denied";
-        else if (error==ENOENT) *reason=@"File missing from the Messages folder";
+        else if (error==ENOENT) *reason=@"File missing at the path recorded by Messages";
         else if (error==ENODATA) *reason=@"Not downloaded · Open in Messages";
         else *reason=@"Couldn’t verify the local attachment";
     }
@@ -58,7 +59,7 @@ static int Denied(int error, NSString **reason) {
 
 // A descriptor walk avoids following even an intermediate symlink. Refuse
 // other mounts, hard links, devices, pipes and unmaterialized cloud files.
-static int OpenAttachment(NSString *root, NSString *relative, struct stat *metadata, NSString **reason) {
+static int OpenLocalFile(NSString *root, NSString *relative, BOOL owned, struct stat *metadata, NSString **reason) {
     if (!root.isAbsolutePath || !PlainPath(root) || !PlainPath(relative) || relative.isAbsolutePath)
         return Denied(EINVAL,reason);
     int flags=O_RDONLY|O_NOFOLLOW_ANY|O_NONBLOCK|O_CLOEXEC;
@@ -66,10 +67,10 @@ static int OpenAttachment(NSString *root, NSString *relative, struct stat *metad
     if (fd<0) return Denied(errno,reason);
     struct statfs fs;
     struct stat base;
-    if (fstatfs(fd,&fs) || !(fs.f_flags&MNT_LOCAL) || fstat(fd,&base)) {
+    if (fstatfs(fd,&fs) || !(fs.f_flags&MNT_LOCAL) || fstat(fd,&base) || (owned && base.st_uid!=getuid())) {
         close(fd); return Denied(EINVAL,reason);
     }
-    NSArray *parts=[@[@"Attachments"] arrayByAddingObjectsFromArray:relative.pathComponents];
+    NSArray *parts=relative.pathComponents;
     for (NSUInteger i=0;i<parts.count;i++) {
         BOOL last=i+1==parts.count;
         const char *component=[parts[i] fileSystemRepresentation];
@@ -78,7 +79,8 @@ static int OpenAttachment(NSString *root, NSString *relative, struct stat *metad
             int error=component ? errno : EINVAL;
             close(fd); return Denied(error,reason);
         }
-        if (sb.st_dev!=base.st_dev || (last ? !S_ISREG(sb.st_mode) : !S_ISDIR(sb.st_mode))) {
+        if (sb.st_dev!=base.st_dev || (owned && sb.st_uid!=getuid()) ||
+            (last ? !S_ISREG(sb.st_mode) : !S_ISDIR(sb.st_mode))) {
             close(fd); return Denied(EINVAL,reason);
         }
         if (sb.st_flags&SF_DATALESS) { close(fd); return Denied(ENODATA,reason); }
@@ -96,9 +98,60 @@ static int OpenAttachment(NSString *root, NSString *relative, struct stat *metad
     return fd;
 }
 
+static int OpenAttachment(NSString *root, NSString *relative, BOOL preview, struct stat *metadata, NSString **reason) {
+    if (!PlainPath(relative) || relative.isAbsolutePath) return Denied(EINVAL,reason);
+    NSString *tree=preview ? @"Caches/Previews" : @"Attachments";
+    return OpenLocalFile(root,[tree stringByAppendingPathComponent:relative],NO,metadata,reason);
+}
+
 static NSArray *Identity(struct stat s) {
     return @[@(s.st_dev),@(s.st_ino),@(s.st_size),@(s.st_mtimespec.tv_sec),@(s.st_mtimespec.tv_nsec),
              @(s.st_ctimespec.tv_sec),@(s.st_ctimespec.tv_nsec)];
+}
+
+// Older stores use at_<part>_<UUID> as the attachment directory. Preserve
+// the part number and UUID spelling when deriving both types of cache key.
+// Never enumerate the cache or look up a file by its basename alone.
+static NSArray<NSString *> *PreviewPaths(NSString *original) {
+    if (!PlainPath(original) || original.isAbsolutePath) return nil;
+    NSArray<NSString *> *parts=original.pathComponents;
+    if (parts.count!=4) return nil;
+    NSString *identifier=parts[2], *guid=identifier;
+    BOOL numbered=[identifier hasPrefix:@"at_"];
+    if (numbered) {
+        NSArray<NSString *> *fields=[identifier componentsSeparatedByString:@"_"];
+        if (fields.count!=3 || !fields[1].length || fields[1].length>20 ||
+            [fields[1] rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"0123456789"].invertedSet].location!=NSNotFound)
+            return nil;
+        guid=fields[2];
+    }
+    NSUUID *uuid=guid.length==36 ? [[NSUUID alloc] initWithUUIDString:guid] : nil;
+    if (!uuid || [guid caseInsensitiveCompare:uuid.UUIDString]!=NSOrderedSame) return nil;
+    NSCharacterSet *nonHex=[NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdefABCDEF"].invertedSet;
+    for (NSUInteger i=0;i<2;i++)
+        if (parts[i].length!=2 || [parts[i] rangeOfCharacterFromSet:nonHex].location!=NSNotFound) return nil;
+    if ([parts[3] hasPrefix:@"."] || !parts[3].pathExtension.length) return nil;
+    NSString *stem=[@"Attachments" stringByAppendingPathComponent:original.stringByDeletingPathExtension];
+    NSArray *paths=@[[stem stringByAppendingString:@"-preview.ktx"],[stem stringByAppendingString:@"-preflight.ktx"]];
+    if (!numbered) return paths;
+    return [paths arrayByAddingObject:[NSString stringWithFormat:@"Search/Photos-%@.png",identifier]];
+}
+
+static NSString *LiveMessagesFolder(void) {
+    return [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Messages"];
+}
+
+static NSString *SyndicationFolder(void) {
+    return [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Photos/Libraries/Syndication.photoslibrary"];
+}
+
+// Derive the only allowed JPEG path from the asset UUID. No database
+// filename or arbitrary Photos library path is ever followed.
+static NSString *SyndicationJPEG(NSString *asset) {
+    if (![asset isKindOfClass:NSString.class] || asset.length!=36 ||
+        ![[[NSUUID alloc] initWithUUIDString:asset].UUIDString isEqual:asset]) return nil;
+    return [NSString stringWithFormat:@"scopes/syndication/resources/derivatives/masters/%@/%@_4_5005_c.jpeg",
+            [asset substringToIndex:1],asset];
 }
 
 static int OpenCurrent(NSDictionary *content, struct stat *sb) {
@@ -106,9 +159,21 @@ static int OpenCurrent(NSDictionary *content, struct stat *sb) {
     if (![media isKindOfClass:NSDictionary.class]) return -1;
     NSString *root=media[@"appleRoot"], *path=media[@"path"];
     if (![root isKindOfClass:NSString.class] || ![path isKindOfClass:NSString.class]) return -1;
-    NSString *prefix=[root stringByAppendingString:@"/Attachments/"];
+    BOOL preview=[media[@"applePreview"] boolValue];
+    if (media[@"appleSyndication"]) {
+        NSString *jpeg=SyndicationJPEG(media[@"appleSyndication"]);
+        if (!preview || ![root isEqual:LiveMessagesFolder()] || !jpeg ||
+            ![path isEqual:[SyndicationFolder() stringByAppendingPathComponent:jpeg]] ||
+            !PreviewPaths(media[@"appleOriginal"]).count) return -1;
+        int fd=OpenLocalFile(SyndicationFolder(),jpeg,YES,sb,NULL);
+        if (fd>=0 && ![Identity(*sb) isEqual:media[@"appleFile"]]) { close(fd); return -1; }
+        return fd;
+    }
+    NSString *prefix=[root stringByAppendingString:preview ? @"/Caches/Previews/" : @"/Attachments/"];
     if (![path hasPrefix:prefix]) return -1;
-    int fd=OpenAttachment(root,[path substringFromIndex:prefix.length],sb,NULL);
+    NSString *relative=[path substringFromIndex:prefix.length];
+    if (preview && ![PreviewPaths(media[@"appleOriginal"]) containsObject:relative]) return -1;
+    int fd=OpenAttachment(root,relative,preview,sb,NULL);
     if (fd>=0 && ![Identity(*sb) isEqual:media[@"appleFile"]]) { close(fd); return -1; }
     return fd;
 }
@@ -121,13 +186,7 @@ BOOL MWAppleAttachmentIsCurrent(NSDictionary *content) {
     return YES;
 }
 
-BOOL MWAppleAttachmentNeedsRefresh(NSDictionary *row) {
-    if (![row[@"apple"] boolValue]) return NO;
-    NSDictionary *content=row[@"content"];
-    return [row[@"appleUnavailable"] boolValue] || (content[@"media"] && !MWAppleAttachmentIsCurrent(content));
-}
-
-NSData *MWAppleAttachmentPrefix(NSDictionary *content, NSUInteger maxBytes) {
+static NSData *ReadSmallFile(NSDictionary *content, NSUInteger maxBytes) {
     struct stat sb;
     int fd=OpenCurrent(content,&sb);
     if (fd<0) return nil;
@@ -141,27 +200,67 @@ NSData *MWAppleAttachmentPrefix(NSDictionary *content, NSUInteger maxBytes) {
     return data;
 }
 
+NSData *MWAppleAttachmentPrefix(NSDictionary *content, NSUInteger maxBytes) {
+    if ([content[@"media"][@"applePreview"] boolValue]) return nil;
+    return ReadSmallFile(content,maxBytes);
+}
+
 static size_t ReadAt(void *info, void *buffer, off_t offset, size_t count) {
     ssize_t bytes=pread(*(int *)info,buffer,count,offset);
     return bytes>0 ? (size_t)bytes : 0;
 }
 
-static BOOL ImageSize(int fd, off_t length, CGSize *size) {
+static const NSUInteger PreviewByteLimit=8*1024*1024;
+static const NSUInteger PreviewSideLimit=4096;
+
+static NSString *PreviewType(NSString *path) {
+    if ([path hasSuffix:@".jpeg"]) return @"public.jpeg";
+    return [path hasSuffix:@".png"] ? @"public.png" : @"com.apple.atx";
+}
+
+static BOOL ImageDimensions(CGImageSourceRef source, CGSize *size, NSString *previewType) {
+    NSString *type=(__bridge NSString *)CGImageSourceGetType(source);
+    if (previewType && (![type isEqual:previewType] || CGImageSourceGetCount(source)!=1)) return NO;
+    if (!type || [type isEqual:@"com.adobe.pdf"] || [type isEqual:@"public.svg-image"]) return NO;
+    NSDictionary *properties=CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(source,0,NULL));
+    CGFloat w=[properties[(__bridge NSString *)kCGImagePropertyPixelWidth] doubleValue];
+    CGFloat h=[properties[(__bridge NSString *)kCGImagePropertyPixelHeight] doubleValue];
+    NSInteger orientation=[properties[(__bridge NSString *)kCGImagePropertyOrientation] integerValue];
+    *size=orientation>=5 && orientation<=8 ? CGSizeMake(h,w) : CGSizeMake(w,h);
+    CGFloat limit=previewType ? PreviewSideLimit : 100000;
+    return w>0 && h>0 && w<=limit && h<=limit;
+}
+
+static BOOL ImageSize(int fd, off_t length, CGSize *size, NSString *previewType) {
     CGDataProviderDirectCallbacks callbacks={ .getBytesAtPosition=ReadAt };
     CGDataProviderRef data=CGDataProviderCreateDirect(&fd,length,&callbacks);
     if (!data) return NO;
     CGImageSourceRef source=CGImageSourceCreateWithDataProvider(data,NULL);
     CGDataProviderRelease(data);
     if (!source) return NO;
-    NSDictionary *properties=CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(source,0,NULL));
-    NSString *type=(__bridge NSString *)CGImageSourceGetType(source);
-    BOOL image=type && ![type isEqual:@"com.adobe.pdf"] && ![type isEqual:@"public.svg-image"];
+    BOOL valid=ImageDimensions(source,size,previewType);
     CFRelease(source);
-    CGFloat w=[properties[(__bridge NSString *)kCGImagePropertyPixelWidth] doubleValue];
-    CGFloat h=[properties[(__bridge NSString *)kCGImagePropertyPixelHeight] doubleValue];
-    NSInteger orientation=[properties[(__bridge NSString *)kCGImagePropertyOrientation] integerValue];
-    *size=orientation>=5 && orientation<=8 ? CGSizeMake(h,w) : CGSizeMake(w,h);
-    return image && w>0 && h>0 && w<=100000 && h<=100000;
+    return valid;
+}
+
+CGImageRef MWApplePreviewCreateImage(NSDictionary *content, NSUInteger maxPixelSize) {
+    if (![content[@"media"][@"applePreview"] boolValue] || !maxPixelSize) return NULL;
+    NSData *bytes=ReadSmallFile(content,PreviewByteLimit);
+    if (!bytes) return NULL;
+    CGImageSourceRef source=CGImageSourceCreateWithData((__bridge CFDataRef)bytes,NULL);
+    if (!source) return NULL;
+    CGImageRef image=NULL;
+    CGSize size=CGSizeZero;
+    if (ImageDimensions(source,&size,PreviewType(content[@"media"][@"path"]))) {
+        NSDictionary *options=@{(__bridge id)kCGImageSourceCreateThumbnailFromImageAlways:@YES,
+            (__bridge id)kCGImageSourceCreateThumbnailWithTransform:@YES,
+            (__bridge id)kCGImageSourceShouldCacheImmediately:@YES,
+            (__bridge id)kCGImageSourceThumbnailMaxPixelSize:@(MIN(maxPixelSize,PreviewSideLimit))};
+        image=CGImageSourceCreateThumbnailAtIndex(source,0,(__bridge CFDictionaryRef)options);
+    }
+    CFRelease(source);
+    if (image && !MWAppleAttachmentIsCurrent(content)) { CGImageRelease(image); return NULL; }
+    return image;
 }
 
 // Read just track metadata on the history queue. Never follow external
@@ -205,6 +304,62 @@ static NSCache *MediaMetadata(void) {
     return cache;
 }
 
+static NSArray *PreviewMetadata(int fd, struct stat sb, NSArray *identity, NSString *expected) {
+    NSArray *key=@[identity,expected];
+    NSArray *metadata=[MediaMetadata() objectForKey:key];
+    if (!metadata) {
+        CGSize size=CGSizeZero;
+        if (sb.st_size<=PreviewByteLimit && ImageSize(fd,sb.st_size,&size,expected)) {
+            metadata=@[@(size.width),@(size.height)];
+            [MediaMetadata() setObject:metadata forKey:key];
+        }
+    }
+    return metadata;
+}
+
+#include "MWAppleSyndication.inc"
+
+static NSDictionary *PhotoPreview(NSString *root, NSString *original, NSString *name,
+                                  NSArray *partial, NSString *beforePath) {
+    for (NSString *relative in PreviewPaths(original)) {
+        NSString *path=[[root stringByAppendingPathComponent:@"Caches/Previews"] stringByAppendingPathComponent:relative];
+        if ([path isEqual:beforePath]) break;
+        struct stat sb;
+        int fd=OpenAttachment(root,relative,YES,&sb,NULL);
+        if (fd<0) continue;
+        NSArray *identity=Identity(sb);
+        NSArray *metadata=PreviewMetadata(fd,sb,identity,PreviewType(relative));
+        close(fd);
+        if (!metadata) continue;
+        NSMutableDictionary *media=[@{@"path":path,@"width":metadata[0],@"height":metadata[1],@"applePreview":@YES,
+            @"appleOriginal":original,@"appleRoot":root,@"appleFile":identity} mutableCopy];
+        if (partial) media[@"applePartial"]=partial;
+        NSDictionary *result=@{@"kind":@"image",@"name":name,@"file_name":name,@"media":media.copy};
+        if (MWAppleAttachmentIsCurrent(result)) return result;
+    }
+    return nil;
+}
+
+BOOL MWAppleAttachmentNeedsRefresh(NSDictionary *row) {
+    if (![row[@"apple"] boolValue]) return NO;
+    NSDictionary *content=row[@"content"];
+    NSDictionary *media=content[@"media"];
+    if ([row[@"appleUnavailable"] boolValue] || (media && !MWAppleAttachmentIsCurrent(content))) return YES;
+    if (![media[@"applePreview"] boolValue]) return NO;
+    // Downloads and higher-quality previews can arrive without a WAL write.
+    // Avoid repeatedly decoding an incomplete original until it changes.
+    NSString *root=media[@"appleRoot"], *original=media[@"appleOriginal"];
+    struct stat sb;
+    int fd=OpenAttachment(root,original,NO,&sb,NULL);
+    if (fd>=0) {
+        close(fd);
+        if (![media[@"applePartial"] isEqual:Identity(sb)]) return YES;
+    }
+    if ([media[@"path"] hasSuffix:@"-preview.ktx"]) return NO;
+    if ([media[@"appleVideoPoster"] boolValue]) return NO;
+    return PhotoPreview(root,original,content[@"name"] ?: @"",nil,media[@"path"])!=nil;
+}
+
 NSDictionary *MWAppleAttachment(NSURL *folder, NSString *filename, NSString *name, NSString *mime, NSString *uti) {
     return MWAppleResolveAttachment(folder,filename,name,mime,uti,NULL);
 }
@@ -227,19 +382,19 @@ NSDictionary *MWAppleResolveAttachment(NSURL *folder, NSString *filename, NSStri
     if (!relative.length) return nil;
     struct stat sb;
     NSString *failure=nil;
-    int fd=OpenAttachment(root,relative,&sb,&failure);
+    int fd=OpenAttachment(root,relative,NO,&sb,&failure);
+    int error=errno;
     // A plain path can contain an escaped leaf even outside a file URL.
     // Prefer a literal file. Decode once only when Messages independently
     // supplies that exact transfer name, never changing the parent directory.
-    if (fd<0 && errno==ENOENT &&
+    if (fd<0 && error==ENOENT &&
         ![filename.lowercaseString hasPrefix:@"file:"] && [relative.lastPathComponent containsString:@"%"] &&
         PlainPath(name) && ![name containsString:@"/"] &&
         [relative.lastPathComponent.stringByRemovingPercentEncoding isEqual:name]) {
         relative=[relative.stringByDeletingLastPathComponent stringByAppendingPathComponent:name];
-        fd=OpenAttachment(root,relative,&sb,&failure);
+        fd=OpenAttachment(root,relative,NO,&sb,&failure);
+        error=errno;
     }
-    if (fd<0) { if (reason) *reason=failure; return nil; }
-    NSString *path=[[root stringByAppendingPathComponent:@"Attachments"] stringByAppendingPathComponent:relative];
     if (!PlainPath(name) || name.length>255 || [name containsString:@"/"]) name=relative.lastPathComponent;
     UTType *type=uti.length ? [UTType typeWithIdentifier:uti] : nil;
     UTType *ext=relative.pathExtension.length ? [UTType typeWithFilenameExtension:relative.pathExtension] : nil;
@@ -252,6 +407,16 @@ NSDictionary *MWAppleResolveAttachment(NSURL *folder, NSString *filename, NSStri
     NSArray *movies=@[@"mov",@"mp4",@"m4v",@"3gp",@"m4a",@"mp3",@"aac",@"caf",@"aiff",@"amr",@"wav",@"flac"];
     BOOL image=[images containsObject:suffix] || [lower hasPrefix:@"image/"] ||
                [type conformsToType:UTTypeImage] || [ext conformsToType:UTTypeImage];
+    BOOL canPreview=image && (!lower.length || [lower hasPrefix:@"image/"]);
+    if (fd<0) {
+        // Do not fall back after a permission error, unsafe file, or invalid path.
+        NSDictionary *preview=nil;
+        if ((error==ENOENT || error==ENODATA) && canPreview)
+            preview=PhotoPreview(root,relative,name,nil,nil);
+        if (reason) *reason=preview ? nil : failure;
+        return preview;
+    }
+    NSString *path=[[root stringByAppendingPathComponent:@"Attachments"] stringByAppendingPathComponent:relative];
     BOOL av=[movies containsObject:suffix] || [lower hasPrefix:@"video/"] || [lower hasPrefix:@"audio/"] ||
             [type conformsToType:UTTypeAudiovisualContent] || [ext conformsToType:UTTypeAudiovisualContent];
     NSArray *identity=Identity(sb);
@@ -263,14 +428,15 @@ NSDictionary *MWAppleResolveAttachment(NSURL *folder, NSString *filename, NSStri
             size=CGSizeMake([metadata[1] doubleValue],[metadata[2] doubleValue]);
             seconds=[metadata[3] integerValue];
         } else {
-            kind=image ? (ImageSize(fd,sb.st_size,&size) ? @"image" : nil) : MovieOrAudio(path,&size,&seconds);
+            kind=image ? (ImageSize(fd,sb.st_size,&size,nil) ? @"image" : nil) : MovieOrAudio(path,&size,&seconds);
             if (kind) [MediaMetadata() setObject:@[kind,@(size.width),@(size.height),@(seconds)] forKey:key];
         }
     }
     close(fd);
     if (!kind) {
-        if (reason) *reason=@"Local file couldn’t be decoded";
-        return nil;
+        NSDictionary *preview=canPreview ? PhotoPreview(root,relative,name,identity,nil) : nil;
+        if (reason) *reason=preview ? nil : @"Local file couldn’t be decoded";
+        return preview;
     }
     NSDictionary *result=@{@"kind":kind,@"name":name,@"file_name":name,@"seconds":@(seconds),
         @"media":@{@"path":path,@"size":@(sb.st_size),@"width":@(size.width),@"height":@(size.height),

@@ -60,6 +60,7 @@ static void waitForCondition(BOOL (^done)(void),int line) {
 @interface FixtureArchive : NSObject
 @property NSArray *rows;
 @property NSDictionary *byChat;
+@property NSDictionary *recovery;
 @end
 @implementation FixtureArchive
 - (NSDictionary *)phoneArchive:(NSDictionary *)r {
@@ -68,6 +69,10 @@ static void waitForCondition(BOOL (^done)(void),int line) {
     NSArray *rows=_byChat ? _byChat[r[@"chat"]] : _rows;
     assert(rows && (_byChat || [r[@"chat"] isEqual:chat]) && [r[@"session"] isEqual:@1]);
     if ([r[@"op"] isEqual:@"historyBounds"]) return range(rows);
+    if ([r[@"op"] isEqual:@"backupMediaCheck"]) {
+        assert([r[@"chat"] isEqual:_recovery[@"chat"]] && [r[@"message"] isEqual:_recovery[@"id"]]);
+        return @{@"available":@YES,@"item":_recovery};
+    }
     assert([r[@"op"] isEqual:@"historyPage"]);
     return page(rows,[r[@"at"] longLongValue],[r[@"older"] boolValue],r[@"cursor"],[r[@"limit"] unsignedIntegerValue]);
 }
@@ -279,8 +284,10 @@ static void checkMixedPages(void) {
     _store.selection=mainNumber;
     long long t=1546300800;
     FixtureArchive *archive=[FixtureArchive new];
+    NSMutableDictionary *missing=numberRow(firstNumber,1,t-100).mutableCopy;
+    missing[@"backupMissing"]=@YES;
     archive.byChat=@{mainNumber:@[numberRow(mainNumber,1,t+100)],
-                     firstNumber:@[numberRow(firstNumber,1,t-100)],otherNumber:@[numberRow(otherNumber,1,t)]};
+                     firstNumber:@[missing.copy],otherNumber:@[numberRow(otherNumber,1,t)]};
     _active.engine=(id)archive;
     [_store apply:@{@"type":@"Messages",@"chat":mainNumber,@"messages":archive.byChat[mainNumber]}];
     [self saveLinkedChats:@[mainNumber,@"self@lid",locked,group,firstNumber,otherNumber,firstNumber] forChat:mainNumber];
@@ -301,6 +308,16 @@ static void checkMixedPages(void) {
     [self showSharedMessage:@"w1" source:firstNumber primary:mainNumber timestamp:t-100];
     until(^BOOL{ return self->_transcript.browsingHistory; });
     assert([_yearHistory.highlight isEqual:shown.firstObject[@"id"]] && [_store.selection isEqual:mainNumber]);
+    NSMutableDictionary *repaired=numberRow(firstNumber,1,t-100).mutableCopy;
+    repaired[@"content"]=@{@"kind":@"document",@"file_name":@"note.txt",@"media":@{@"path":@"/fixture/note.txt"}};
+    archive.recovery=repaired.copy;
+    assert([_yearHistory.rows.firstObject[@"backupMissing"] boolValue]);
+    [self refreshBackupMedia:@{@"chat":firstNumber,@"message":@"w1"}];
+    until(^BOOL{ return !self->_yearHistory.rows.firstObject[@"backupMissing"]; });
+    assert([_yearHistory.rows.firstObject[@"content"][@"kind"] isEqual:@"document"]);
+    assert([_yearHistory.rows.firstObject[@"id"] isEqual:shown.firstObject[@"id"]] &&
+           [[_store message:@"w1"][@"content"][@"kind"] isEqual:@"text"]);
+    puts("PASS restored file replaces only the linked placeholder with the correct source and original ID");
     [_store apply:@{@"type":@"ChatUpdated",@"item":@{@"id":firstNumber,@"kind":@"direct",@"locked":@YES}}];
     _store.unlocked=YES;
     [self render];

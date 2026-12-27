@@ -29,6 +29,9 @@ NS_ASSUME_NONNULL_BEGIN
 @interface MWApp (SpotlightSources)
 /// Main thread, after opt-in. Nil when the account itself is unavailable.
 - (nullable MWSpotlightSources *)spotlightSources;
+/// An independent, transient snapshot for an explicit in-app search. No
+/// Spotlight consent required and no data is ever handed to the index.
+- (nullable MWSpotlightSources *)allChatSearchSources;
 @end
 
 NS_ASSUME_NONNULL_END

@@ -1,5 +1,6 @@
 #import "MWAppleReader.h"
 #import "MWTimeline.h"
+#import "ApplePreviewFixture.h"
 #import <AppKit/AppKit.h>
 #import <sqlite3.h>
 
@@ -187,6 +188,18 @@ static void Fixture(NSURL *path) {
     Check([shown[2][@"content"][@"kind"] isEqual:@"location"] && [shown[2][@"content"][@"name"] isEqual:@"Park"]);
     Check([shown[0][@"mediumStart"] isEqual:@"iMessage"] && !shown[1][@"mediumStart"] && !shown[2][@"mediumStart"] && !shown[3][@"mediumStart"]);
     Check([NSSet setWithArray:[shown valueForKey:@"id"]].count==4 && timeline.apple.count==2);
+    // A row inherits the first part's fields. Its transfer identifier must
+    // never leak onto a different bubble when expanding the album.
+    NSMutableDictionary *transferAlbum=[album.firstObject mutableCopy];
+    NSMutableArray *pieces=[transferAlbum[@"appleParts"] mutableCopy];
+    NSMutableDictionary *firstPart=[pieces[0] mutableCopy];
+    firstPart[@"appleFetch"]=transferAlbum[@"appleFetch"]=@{@"transfer":@"first"};
+    pieces[0]=firstPart;
+    transferAlbum[@"appleParts"]=pieces;
+    MWTimeline *isolated=[MWTimeline new];
+    [isolated setPage:@[transferAlbum] older:NO more:NO];
+    NSArray *bubbles=[isolated interleave:@[] complete:YES];
+    Check(bubbles.count==3 && bubbles[0][@"appleFetch"] && !bubbles[1][@"appleFetch"] && !bubbles[2][@"appleFetch"]);
     Check([[reader messagesForHandles:handles chat:jid before:timeline.apple.firstObject limit:1 error:&error] isEqual:fresh]);
     Check([jpeg writeToURL:[base URLByAppendingPathComponent:@"waiting.jpg"] atomically:YES]);
     NSArray *updated=[reader messagesForHandles:handles chat:jid before:last.firstObject limit:1 error:&error];
@@ -215,6 +228,31 @@ static void Fixture(NSURL *path) {
     query[@"older"]=@NO; query[@"limit"]=@8; query[@"at"]=@1628307201;
     batch=[history sharedPage:query];
     Check(([[batch[@"items"] valueForKey:@"id"] isEqual:@[@"apple:18",@"apple:18:part:1"]]));
+    // Only the cached texture is present. Both views should still agree on
+    // the caption and the exact album position, then upgrade in place.
+    NSURL *root=path.URLByDeletingLastPathComponent;
+    NSDictionary *texture=MWTestPreviewContent(root);
+    NSString *relative=texture[@"media"][@"appleOriginal"];
+    Run(db,[NSString stringWithFormat:@"UPDATE message SET guid='11111111-2222-4333-8444-555555555555' WHERE ROWID=18;"
+        "UPDATE attachment SET filename='~/Library/Messages/Attachments/%@',"
+        "mime_type='image/heic',transfer_name='Sample.heic',uti='public.heic' WHERE ROWID=3",relative].UTF8String);
+    NSDictionary *cached=[reader messagesForHandles:handles chat:jid before:last.firstObject limit:1 error:&error].firstObject;
+    NSDictionary *shared=[history sharedPage:query][@"items"][0];
+    Check([cached[@"id"] isEqual:shared[@"id"]] && [cached[@"id"] isEqual:@"apple:18"]);
+    Check([cached[@"content"][@"media"][@"applePreview"] boolValue] && [cached[@"content"][@"caption"] isEqual:@"First"]);
+    Check([cached[@"content"] isEqual:shared[@"content"]] && !cached[@"appleUnavailable"]);
+    Check([cached[@"appleGUID"] isEqual:shared[@"appleGUID"]] && shared[@"appleRefresh"]);
+    Check(!cached[@"appleFetch"] && !shared[@"appleFetch"]); // copied archive
+    NSURL *original=[[root URLByAppendingPathComponent:@"Attachments"] URLByAppendingPathComponent:relative];
+    Check([NSFileManager.defaultManager createDirectoryAtURL:original.URLByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:NULL]);
+    Check([jpeg writeToURL:original atomically:YES]);
+    Check(MWAppleAttachmentNeedsRefresh(cached));
+    NSDictionary *seek=@{@"chat":jid,@"section":@"media",@"older":@NO,@"limit":@1,@"cursor":shared[@"appleRefresh"]};
+    NSDictionary *restored=[history sharedPage:seek][@"items"][0];
+    Check(!restored[@"appleRefresh"]);
+    Check([restored[@"id"] isEqual:shared[@"id"]] && !restored[@"content"][@"media"][@"applePreview"]);
+    Check([restored[@"content"][@"media"][@"height"] integerValue]==64);
+    puts("PASS preview-only album photo, identity and caption shared by the transcript and media browser, late original");
     query[@"older"]=@YES;
     Check(([[[history sharedPage:query][@"items"] valueForKey:@"id"] isEqual:@[@"apple:3"]]));
     query[@"section"]=@"docs";

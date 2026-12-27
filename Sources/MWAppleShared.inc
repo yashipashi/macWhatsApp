@@ -61,15 +61,17 @@ static NSArray *SharedLinks(sqlite3_stmt *s) {
             @"%@, page AS MATERIALIZED (SELECT m.ROWID AS mid, c.service AS svc, %@ AS ns %@ %@ "
              "AND (ns,m.ROWID)%@(?,?) ORDER BY ns %@,mid %@ LIMIT %d) "
              "SELECT m.ROWID,m.date,m.is_from_me,%@,%@,%@,COALESCE(NULLIF(%@,''),p.svc),"
-             "NULL,NULL,NULL,NULL,NULL,%@,%@ FROM page p JOIN message m ON m.ROWID=p.mid ORDER BY p.ns %@,p.mid %@",
+             "%@,NULL,NULL,NULL,NULL,%@,%@ FROM page p JOIN message m ON m.ROWID=p.mid ORDER BY p.ns %@,p.mid %@",
              prefix,MessageTime,source,ExcludeTapbacks(m),relation,order,order,scan+1,
              Column(m,@"m.text"),Column(m,@"m.attributedBody"),Column(m,@"m.subject"),Column(m,@"m.service"),
-             Column(m,@"m.cache_has_attachments"),Column(m,@"m.is_audio_message"),order,order];
+             Column(m,@"m.guid"),Column(m,@"m.cache_has_attachments"),Column(m,@"m.is_audio_message"),order,order];
         sqlite3_stmt *s=Select(db,sql,handles);
         if (!s) return nil;
         sqlite3_bind_int64(s,(int)handles.count+1,anchor);
         sqlite3_bind_int64(s,(int)handles.count+2,rid);
         sqlite3_stmt *files=links ? NULL : AttachmentQuery(db);
+        MWAppleSyndication *previews=[section isEqual:@"media"] ?
+            [[MWAppleSyndication alloc] initWithMessagesDatabase:self->_url] : nil;
         if (!links && !files) { sqlite3_finalize(s); return @[@{@"items":@[],@"more":@NO}]; }
         NSMutableArray *items=[NSMutableArray array];
         NSString *next=nil;
@@ -82,7 +84,7 @@ static NSArray *SharedLinks(sqlite3_stmt *s) {
                 next=[prefixID stringByAppendingFormat:@"%lld:%lld:0",ns,row];
                 break;
             }
-            NSArray *parts=links ? SharedLinks(s) : BodyParts(s,files,folder,&failed,section);
+            NSArray *parts=links ? SharedLinks(s) : BodyParts(s,files,folder,previews,&failed,section);
             if (failed) break;
             for (NSUInteger n=offset;n<parts.count;n++) {
                 NSUInteger i=older ? parts.count-1-n : n;
@@ -103,7 +105,17 @@ static NSArray *SharedLinks(sqlite3_stmt *s) {
                 NSMutableDictionary *item=[@{@"id":mid,@"chat":jid,@"timestamp":UnixSeconds(raw),
                     @"apple":@YES,@"medium":Medium(Text(s,6,64)),@"from_me":@(own),@"sender":own ? @"apple:self" : jid} mutableCopy];
                 if (links) { item[@"message"]=mid; item[@"url"]=part[@"url"]; }
-                else item[@"content"]=content;
+                else {
+                    item[@"content"]=content;
+                    if (part[@"appleFetch"]) item[@"appleFetch"]=part[@"appleFetch"];
+                    NSString *guid=Text(s,7,192);
+                    if (guid.length==36) item[@"appleGUID"]=guid;
+                    if (part[@"appleUnavailable"] || [content[@"media"][@"applePreview"] boolValue]) {
+                        // An exact forward cursor for just this album part, even across tied dates.
+                        item[@"appleRefresh"]=[NSString stringWithFormat:@"%@:%@:0:%lld:%lld:%lu",
+                            scope,section,ns,row,(unsigned long)i];
+                    }
+                }
                 [items addObject:item.copy];
             }
             if (next) break;

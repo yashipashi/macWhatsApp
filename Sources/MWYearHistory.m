@@ -138,6 +138,41 @@ static NSString *LinkedID(NSString *jid, NSString *mid) {
     if (rows.count>limit) rows=[rows subarrayWithRange:NSMakeRange(older?rows.count-limit:0,limit)];
     return @{@"rows":rows,@"more":@(more && rows.count>0)};
 }
+- (void)checkBackupSource:(NSString *)source message:(NSString *)mid completion:(void (^)(NSDictionary *))completion {
+    if (!source.length || !mid.length || ![_sources containsObject:source] || !_session) { completion(nil); return; }
+    NSDictionary *request=@{@"op":@"backupMediaCheck",@"account":_account,@"session":_session,
+                            @"chat":source,@"message":mid};
+    NSUInteger generation=_generation;
+    __weak typeof(self) weak=self;
+    [_queue addOperationWithBlock:^{
+        MWYearHistory *history=weak;
+        if (!history) return;
+        NSDictionary *result=history->_archive(request);
+        dispatch_async(dispatch_get_main_queue(),^{
+            if (history->_generation==generation) completion(result);
+        });
+    }];
+}
+
+- (void)replaceBackupPlaceholder:(NSDictionary *)message {
+    NSString *source=message[@"chat"], *mid=message[@"id"];
+    if (!source || !mid || ![_sources containsObject:source] || ![message[@"content"][@"media"][@"path"] isAbsolutePath]) return;
+    for (NSUInteger i=0;i<_rows.count;i++) {
+        NSDictionary *row=_rows[i];
+        if (![row[@"backupMissing"] boolValue] || ![source isEqual:row[@"chat"]] ||
+            ![mid isEqual:row[@"originalID"] ?: row[@"id"]] || ![row[@"timestamp"] isEqual:message[@"timestamp"]]) continue;
+        NSMutableDictionary *updated=row.mutableCopy;
+        [updated removeObjectForKey:@"backupMissing"];
+        updated[@"content"]=message[@"content"];
+        NSMutableArray *rows=_rows.mutableCopy;
+        rows[i]=updated.copy;
+        _rows=rows.copy;
+        _display=nil;
+        if (_changed) _changed(nil);
+        return;
+    }
+}
+
 // A historical window is independent of the live Messages page. Retry
 // visible attachments in place, even if downloading one did not touch the WAL.
 - (void)refreshVisibleAttachments:(NSArray *)visible {

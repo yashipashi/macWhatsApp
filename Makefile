@@ -8,7 +8,7 @@ LINK := -framework CoreSpotlight -framework PDFKit -lz -lsqlite3 -framework Cont
 ENGINE_LIB := build/zapfast-main/target/release/libzapfast.a
 ENGINE_LINK := $(ENGINE_LIB) -Wl,-dead_strip -Wl,-exported_symbol,_mw_* -Wl,-u,_mw_animated_read -Wl,-u,_mw_animated_free -Wl,-u,_mw_copy_line -Wl,-u,_mw_decode_voice -Wl,-u,_mw_free_voice -framework SystemConfiguration -framework OpenGL -framework ApplicationServices -framework CoreVideo -framework Carbon -framework CoreLocation -framework Metal -framework CoreText -framework ServiceManagement -framework CoreAudio -framework ColorSync -framework CoreServices -lc++ -liconv
 SRC := $(wildcard Sources/*.m)
-APPLE_MEDIA := Sources/MWAppleAttachment.m Sources/MWAppleLocation.m
+APPLE_MEDIA := Sources/MWAppleAttachment.m Sources/MWAppleLocation.m Sources/MWAppleDownloads.m
 .PHONY: configure-signing check-signing signing-test app preview demo test bridge-test check-live verify-live verify-preview benchmark stage engine fetch
 app: engine
 	bash Bridge/bundle.sh live
@@ -39,11 +39,15 @@ check-live: stage
 	bash Bridge/cargo.sh test --locked --lib -- mac_archive::tests mac_history::tests mac_phone::tests mac_bridge::tests mac_copy::tests mac_desktop::tests animation::mac_animated::tests app_lock::tests sticker_pace::tests
 	$(MAKE) app
 	$(MAKE) verify-live
-LIVE_DIR := $(if $(filter 1,$(MW_STAGE_UPDATE)),build/Update-0.1.3-26,build)
-verify-preview: LIVE_DIR := build/Preview-0.1.3-26
+LIVE_DIR := $(if $(filter 1,$(MW_STAGE_UPDATE)),build/Update-0.1.3-31,build)
+verify-preview: LIVE_DIR := build/Preview-0.1.3-31
 verify-live verify-preview:
 	bash Bridge/signing.sh $(if $(filter verify-preview,$@),verify-preview,verify) $(LIVE_DIR)/macWhatsApp.app
 	$(MAKE) test-runtime LIVE_DIR="$(LIVE_DIR)"
+	@if [[ "$@" == verify-preview && -f .signing-identity ]]; then \
+	    echo "This ad hoc preview bypasses the signed archive reader. For a live relaunch, open SignPreview.command in Finder."; \
+	    echo "After verification, launch $(subst /Preview-,/Signed-,$(LIVE_DIR))/macWhatsApp.app."; \
+	fi
 .PHONY: test-runtime
 test-runtime:
 	$(CC) $(FLAGS) Sources/MWLocalization.m Sources/MWFormatting.m Sources/MWCopy.m Sources/MWTranscript.m Sources/MWThumbnails.m $(APPLE_MEDIA) Sources/MWAnimated.m Sources/MWViews.m Sources/MWStore.m Tests/LiveABI.m $(ENGINE_LINK) $(LINK) -o $(LIVE_DIR)/live-abi
@@ -119,6 +123,10 @@ messages-test:
 	./build/apple-reader-tests
 	$(CC) $(FLAGS) Sources/MWAppleAttachment.m Tests/AppleAttachmentTests.m $(LINK) -o build/apple-attachment-tests
 	./build/apple-attachment-tests
+	$(CC) $(FLAGS) Sources/MWAppleReader.m Sources/MWAppleLocation.m Sources/MWAppleDownloads.m Tests/AppleSyndicationTests.m $(LINK) -o build/apple-syndication-tests
+	./build/apple-syndication-tests
+	$(CC) $(FLAGS) Tests/AppleDownloadTests.m -framework Cocoa -o build/apple-download-tests
+	./build/apple-download-tests
 	$(CC) $(FLAGS) $(APPLE_MEDIA) Tests/AppleLocationTests.m $(LINK) -o build/apple-location-tests
 	./build/apple-location-tests
 	$(CC) $(FLAGS) Sources/MWLocalization.m Sources/MWTranscript.m Sources/MWThumbnails.m $(APPLE_MEDIA) Sources/MWAnimated.m Sources/MWFormatting.m Sources/MWCopy.m Tests/AppleMediaViewTests.m $(LINK) -o build/apple-media-view-tests
@@ -151,7 +159,7 @@ search-test:
 	./build/conversation-search-tests
 	$(CC) $(FLAGS) Sources/MWSpotlight.m Sources/MWTimeline.m Tests/SpotlightTests.m $(LINK) -o build/spotlight-tests
 	./build/spotlight-tests
-	$(CC) $(FLAGS) Sources/MWLocalization.m Sources/MWStore.m Sources/MWAppleContacts.m Sources/MWAppleReader.m $(APPLE_MEDIA) Sources/MWAddressPicker.m Sources/MWLinkedChats.m Sources/MWEmailSuggestions.m Sources/MWMessagesHistory.m Sources/MWTimeline.m Sources/MWSpotlightSources.m Tests/SpotlightSourcesTests.m $(LINK) -o build/spotlight-sources-tests
+	$(CC) $(FLAGS) Sources/MWLocalization.m Sources/MWStore.m Sources/MWAppleContacts.m Sources/MWAppleReader.m $(APPLE_MEDIA) Sources/MWAddressPicker.m Sources/MWLinkedChats.m Sources/MWEmailSuggestions.m Sources/MWMessagesHistory.m Sources/MWTimeline.m -DMW_DEMO=1 Sources/MWEngine.m Sources/MWSpotlight.m Sources/MWSpotlightController.m Sources/MWSpotlightSources.m Tests/SpotlightSourcesTests.m $(LINK) -o build/spotlight-sources-tests
 	./build/spotlight-sources-tests
 	$(CC) $(FLAGS) Sources/MWSidebarLinks.m Tests/SidebarLinksTests.m $(LINK) -o build/sidebar-links-tests
 	./build/sidebar-links-tests

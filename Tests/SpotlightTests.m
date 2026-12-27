@@ -10,6 +10,10 @@
 @interface FakeIndex : NSObject
 @property NSMutableDictionary<NSString *,CSSearchableItem *> *items;
 @property NSUInteger writes, purges;
+@property NSInteger failure;
+@property NSUInteger rejections;
+@property (copy) void (^lateReply)(NSError *);
+@property BOOL deferReply;
 @property BOOL discard;
 @property (copy) void (^duringWrite)(void);
 @end
@@ -22,6 +26,12 @@
     assert(!NSThread.isMainThread && domains.count==1);
     NSString *root=domains.firstObject;
     if (![root containsString:@"."]) _purges++;
+    if (_deferReply) { _lateReply=done; return; }
+    if (_rejections) {
+        _rejections--;
+        done([NSError errorWithDomain:CSIndexErrorDomain code:_failure userInfo:nil]);
+        return;
+    }
     for (CSSearchableItem *item in _items.allValues) {
         if ([root isEqual:item.domainIdentifier] || [item.domainIdentifier hasPrefix:[root stringByAppendingString:@"."]])
             [_items removeObjectForKey:item.uniqueIdentifier];
@@ -195,13 +205,46 @@ int main(void) { @autoreleasepool {
     __block BOOL purged=NO;
     store.duringWrite=^{
         dispatch_async(dispatch_get_main_queue(),^{
-            [index purge:^(BOOL success) { assert(success && NSThread.isMainThread); purged=YES; }];
+            [index purge:^(NSError *error) { assert(!error && NSThread.isMainThread); purged=YES; }];
         });
     };
     [index replaceAccount:@"owner" chats:@[Chat(@"main")] archive:archive apple:apple update:update];
     Wait(^BOOL{ return purged; });
     store.duringWrite=nil;
     assert(!store.items.count && completions==5);
+    NSUInteger before=store.purges;
+    store.failure=CSIndexErrorCodeRemoteConnectionError;
+    store.rejections=1;
+    __block int replies=0;
+    for (int i=0;i<3;i++) [index purge:^(NSError *error) {
+        assert(!error && NSThread.isMainThread); replies++;
+    }];
+    Wait(^BOOL{ return replies==3; });
+    assert(store.purges==before+2);
+    [index replaceAccount:@"owner" chats:@[Chat(@"main")] archive:archive apple:apple update:update];
+    Wait(^BOOL{ return completions==6; });
+    assert(store.purges==before+2 && store.items.count && ![last[@"failed"] boolValue]);
+    store.failure=CSIndexErrorCodeIndexingUnsupported;
+    store.rejections=1;
+    [index purge:^(NSError *failure) {
+        assert([failure.domain isEqual:CSIndexErrorDomain] && failure.code==CSIndexErrorCodeIndexingUnsupported);
+        replies++;
+    }];
+    Wait(^BOOL{ return replies==4; });
+    assert(store.purges==before+3 && store.items.count);
+    store.deferReply=YES;
+    NSUInteger writes=store.writes;
+    [index purge:^(NSError *failure) { assert(failure.code==CSIndexErrorCodeQuotaExceeded); replies++; }];
+    Wait(^BOOL{ return store.lateReply!=nil; });
+    [index replaceAccount:@"owner" chats:@[Chat(@"main")] archive:archive apple:apple update:update];
+    store.lateReply([NSError errorWithDomain:CSIndexErrorDomain code:CSIndexErrorCodeQuotaExceeded userInfo:nil]);
+    store.lateReply=nil;
+    store.deferReply=NO;
+    Wait(^BOOL{ return replies==5; });
+    [index purge:^(NSError *failure) { assert(!failure); replies++; }];
+    Wait(^BOOL{ return replies==6; });
+    assert(!store.items.count && store.writes==writes && store.purges==before+5);
+    puts("PASS Spotlight removal coalescing, transient retry, exact errors and confirmed cleanup before rebuilding");
     puts("Spotlight: synthetic paging, privacy, incremental edits, linked locators and purge ordering passed.");
     if (getenv("MW_SPOTLIGHT_STRESS")) Stress(index,store);
 } }

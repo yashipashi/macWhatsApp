@@ -4,7 +4,19 @@ Target snapshot [crmne/zapfast at 5898fb8](https://github.com/crmne/zapfast/tree
 
 ## What the tests establish
 
+Build 31 adds a read-only fallback to the local Shared with You cache for photos and video stills. Synthetic tests exercise an album with repeated filenames, exact transfer IDs, ambiguous or hidden assets, a sensitive attachment, symlink and replacement guards, copied archives and a newly restored original. The app uses the same preview reader for the conversation and the attachment browser. The cache layout is specific to macOS and can change. Retrieving a cached JPEG does not confirm delivery of a full-resolution file from iCloud.
+
+Build 30 keeps the Messages transfer provider alive while it waits and records callbacks from either the main or a background queue. Synthetic tests cover unanswered requests, the five-minute pause, access changes, and immediate rechecks of the exact visible item after a file arrives. A late file can also appear through the normal local refresh. In a signed live check, two requests timed out, the queue paused, and neither original appeared. Automatic retrieval from Messages in iCloud remains unverified.
+
+Build 29 requests individual Messages attachments by transfer ID where available. In a live test the helper timed out without receiving the missing files. The browser distinguishes a pending request, a timeout, a reply without a local file, and a helper failure. None of these outcomes establishes that an original was deleted.
+
+Build 28 aligns the attachment browser with the transcript and date dial. Tests check loading older pages above the viewport, two-way year navigation, list and grid selection, and Quick Look during a refresh. Local fixtures cover numbered Messages albums and exact Search PNG previews. The single-attachment request tests use a simulated provider to check path validation, scheduling, cancellation, duplicate suppression and unavailable system interfaces. They do not test iCloud delivery or require a Messages account.
+
+Build 27 adds **Find in All Chats**. Tests cover linked histories, chat attribution, document matches, cross-chat jumps and draft preservation. Generated Messages photo fixtures exercise exact preview lookup, file replacement, export restrictions and switching back to a restored original. WhatsApp tests check the source chat when two messages have the same ID and verify that missing download metadata prevents a retry. These checks do not transfer private media or demonstrate cloud availability.
+
 Build 26 separates sidebar filtering from local conversation search. Generated tests exercise full-history paging, linked WhatsApp numbers, Messages albums, attachment names, document text, cancellation, privacy changes, draft preservation and exact jumps. Sidebar tests protect groups, separate archive states, pins, drafts and unread rows. Attachment tests cover migrated paths, late downloads, stale files and a photo refreshed in place inside a historical album.
+
+Spotlight tests simulate duplicate removals, temporary service failures, delayed replies, opt-out, lock and a sign-out during cleanup. A successful removal covers the next rebuild. A failed removal blocks new indexing and preserves the retry flag.
 
 The optional Spotlight integration uses Core Spotlight and handles native result activation in the app. Tests use a substitute index to check batches, account isolation, source matching, updates, removals and navigation identifiers. Run `make search-test` for the isolated checks and `MW_SPOTLIGHT_STRESS=1 ./build/spotlight-tests` for the generated large archive. Those checks do not measure system indexing speed. Real Spotlight ranking and activation need an installed app on a Mac.
 

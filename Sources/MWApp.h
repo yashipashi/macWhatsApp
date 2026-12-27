@@ -37,7 +37,7 @@ static inline BOOL MWAutoMediaEnabled(NSUserDefaults *defaults, NSString *uid) {
 - (NSString *)name;
 @end
 
-@class MWResolvedSidebar, MWSpotlightSession, MWConversationSearch, MWAppleHistory, MWYearHistory, MWPinnedGrid, MWMessagesSession, MWMutedGroups;
+@class MWSpotlight, MWResolvedSidebar, MWSpotlightSession, MWSpotlightSources, MWConversationSearch, MWAppleHistory, MWYearHistory, MWPinnedGrid, MWMessagesSession, MWMutedGroups;
 @interface MWApp : NSObject <NSApplicationDelegate, NSWindowDelegate, NSTableViewDelegate, NSTableViewDataSource, NSSearchFieldDelegate, NSTextViewDelegate, UNUserNotificationCenterDelegate> {
     NSWindow *_window;
     MWPane *_root,*_rail,*_sidebar,*_header,*_editor,*_field,*_empty,*_cover,*_notice;
@@ -60,7 +60,15 @@ static inline BOOL MWAutoMediaEnabled(NSUserDefaults *defaults, NSString *uid) {
     NSSearchField *_search,*_chatSearch;
     MWPane *_chatResults;
     MWConversationSearch *_chatScan;
+    MWSpotlightSources *_chatSources;
+    NSDictionary *_pendingSearchHit;
+    BOOL _searchAllChats, _searchResolved;
+    NSUInteger _searchRevision, _searchRosterCount;
+    id _searchContactsObserver;
     MWSpotlightSession *_spotSession;
+    MWSpotlight *_spotWriter;
+    NSString *_spotRemovalError;
+    BOOL _spotRemoving;
     MWResolvedSidebar *_sidebarLinks;
     NSString *_spotPending;
     __weak NSTextField *_spotStatus;
@@ -158,6 +166,8 @@ static inline BOOL MWAutoMediaEnabled(NSUserDefaults *defaults, NSString *uid) {
 - (NSArray *)sidebarChats:(NSArray *)chats;
 - (void)resetSidebarLinks;
 - (void)refreshYearAttachments;
+- (void)checkBackupMessage:(MWRow *)message afterDownload:(BOOL)downloaded;
+- (void)refreshBackupMedia:(MWRow *)event;
 - (void)spotlightSettings:(id)sender;
 - (void)updateSpotlight;
 - (void)refreshSpotlightStatus;
@@ -165,6 +175,8 @@ static inline BOOL MWAutoMediaEnabled(NSUserDefaults *defaults, NSString *uid) {
 - (void)forgetSpotlight;
 - (void)stopSpotlight;
 - (void)buildChatSearch;
+- (void)setSearchAllChats:(BOOL)all;
+- (void)refreshSearchScope;
 - (void)updateChatSearch;
 - (void)resetChatSearch;
 - (void)chatQueryChanged;

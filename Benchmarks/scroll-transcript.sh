@@ -12,7 +12,7 @@ ffmpeg -nostdin -v error -f lavfi -i 'testsrc2=s=1280x720:d=0.4' \
     -frames:v 1 "$work/image.jpg" -vf scale=384:-2 -frames:v 1 "$work/poster.jpg" \
     -vf scale=640:-2 -c:v mpeg4 -an "$work/movie.mp4"
 extra=(Benchmarks/TranscriptScroll.m)
-if [[ -f "$src/MWAppleAttachment.m" ]]; then extra+=("$src/MWAppleAttachment.m" -framework UniformTypeIdentifiers -framework CoreGraphics); fi
+if [[ -f "$src/MWAppleAttachment.m" ]]; then extra+=("$src/MWAppleAttachment.m" -lsqlite3 -framework UniformTypeIdentifiers -framework CoreGraphics); fi
 if [[ -f "$src/MWThumbnails.m" ]]; then extra+=("$src/MWThumbnails.m"); fi
 xcrun clang -O2 -fobjc-arc -fblocks -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
     -I"$src" -I"${1:-.}/Bridge" -DMW_DEMO=1 \

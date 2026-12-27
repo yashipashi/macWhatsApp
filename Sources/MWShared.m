@@ -4,13 +4,15 @@
 #import "MWThumbnails.h"
 #import "MWAppleReader.h"
 #import "MWAppleAttachment.h"
+#import "MWAppleDownloads.h"
 #import "MWYearDial.h"
 #import "MWSharedExport.h"
 #import <Quartz/Quartz.h>
 #import <QuickLookThumbnailing/QuickLookThumbnailing.h>
 #import <sys/stat.h>
 
-// The worker returns local archive pages, newest first. Only an attachment's
+// The worker pages in either direction. The browser always shows the oldest
+// items at the top, like the transcript and year dial. Only an attachment's
 // local media path can be previewed. Links, names and captions are labels.
 static NSArray<NSString *> *sharedSections(void) { return @[MWL(@"Media"), MWL(@"Files"), MWL(@"Links")]; }
 static NSArray<NSString *> *sharedKeys(void) { return @[@"media", @"docs", @"links"]; }
@@ -78,8 +80,8 @@ typedef NSDictionary *(^MWSharedRead)(NSDictionary *request);
             }
             MWRow *row=source.items[source.index];
             long long time=[row[@"timestamp"] longLongValue];
-            // Ties keep the primary conversation first, then each source's
-            // original archive order. IDs are unique only inside one chat.
+            // Scan tied sources in opposite orders in each direction so
+            // the displayed order stays identical across a year jump.
             if (!winner || (_newer ? time<=latest : time>latest)) { winner=source; latest=time; }
         }
         if (!winner) { _more=NO; break; }
@@ -103,7 +105,16 @@ typedef NSDictionary *(^MWSharedRead)(NSDictionary *request);
 }
 @end
 
+static BOOL sharedPreviewOnly(MWRow *row) {
+    return [row[@"apple"] boolValue] && [row[@"content"][@"media"][@"applePreview"] boolValue];
+}
+
+static BOOL sharedVideoStill(MWRow *row) {
+    return sharedPreviewOnly(row) && [row[@"content"][@"media"][@"appleVideoPoster"] boolValue];
+}
+
 static NSURL *localAttachment(MWRow *row) {
+    if (sharedPreviewOnly(row)) return nil;
     if ([row[@"apple"] boolValue] && !MWAppleAttachmentIsCurrent(row[@"content"])) return nil;
     NSString *path=row[@"path"];
     struct stat st;
@@ -111,6 +122,10 @@ static NSURL *localAttachment(MWRow *row) {
         lstat(path.fileSystemRepresentation,&st)!=0 || !S_ISREG(st.st_mode) || !st.st_size ||
         access(path.fileSystemRepresentation,R_OK)!=0) return nil;
     return [NSURL fileURLWithPath:path isDirectory:NO];
+}
+
+static BOOL sharedCanPreview(MWRow *row) {
+    return sharedPreviewOnly(row) ? MWAppleAttachmentIsCurrent(row[@"content"]) : localAttachment(row)!=nil;
 }
 
 static MWRow *sharedRow(MWRow *record, NSInteger section, NSDateFormatter *dates, MWStore *store) {
@@ -127,7 +142,7 @@ static MWRow *sharedRow(MWRow *record, NSInteger section, NSDateFormatter *dates
         symbol=@"exclamationmark.triangle";
         detail=[store authorForMessage:record];
     } else {
-        BOOL video=[content[@"kind"] isEqual:@"video"], audio=[content[@"kind"] isEqual:@"audio"];
+        BOOL video=[content[@"kind"] isEqual:@"video"] || sharedVideoStill(record), audio=[content[@"kind"] isEqual:@"audio"];
         symbol=section==1 ? @"doc.text" : audio ? @"waveform" : video ? @"video" : @"photo";
         NSString *kind=section==1 ? MWL(@"Document") : audio ? ([content[@"voice_note"] boolValue] ? MWL(@"Voice message") : MWL(@"Audio")) :
             [content[@"gif"] boolValue] ? @"GIF" : video ? MWL(@"Video") : MWL(@"Photo");
@@ -135,11 +150,12 @@ static MWRow *sharedRow(MWRow *record, NSInteger section, NSDateFormatter *dates
         title=section==1 ? content[@"file_name"] : caption;
         if (!title.length) title=kind;
         NSMutableArray *parts=[NSMutableArray array];
+        if (sharedPreviewOnly(record)) [parts addObject:sharedVideoStill(record) ? MWL(@"Video still") : MWL(@"Preview only")];
         NSString *sender=[store authorForMessage:record];
         if (sender.length) [parts addObject:sender];
-        if (![title isEqual:kind] && section!=1) [parts addObject:kind];
+        if (![title isEqual:kind] && section!=1 && !sharedVideoStill(record)) [parts addObject:kind];
         long long bytes=[content[@"media"][@"size"] longLongValue];
-        if (bytes>0) [parts addObject:[NSByteCountFormatter stringFromByteCount:bytes countStyle:NSByteCountFormatterCountStyleFile]];
+        if (bytes>0 && !sharedPreviewOnly(record)) [parts addObject:[NSByteCountFormatter stringFromByteCount:bytes countStyle:NSByteCountFormatterCountStyleFile]];
         if (section==1 && caption.length) [parts addObject:caption];
         detail=[parts componentsJoinedByString:@"  ·  "];
     }
@@ -156,11 +172,16 @@ static MWRow *sharedRow(MWRow *record, NSInteger section, NSDateFormatter *dates
     if ([record[@"apple"] boolValue]) {
         item[@"apple"]=@YES;
         if (content) item[@"content"]=content;
+        if (record[@"appleGUID"]) item[@"appleGUID"]=record[@"appleGUID"];
+        if (record[@"appleRefresh"]) item[@"appleRefresh"]=record[@"appleRefresh"];
+        if (record[@"appleFetch"]) item[@"appleFetch"]=record[@"appleFetch"];
     }
     if (section<2 && [@[@"image",@"video",@"document",@"audio"] containsObject:content[@"kind"]]) {
         item[@"kind"]=content[@"kind"];
         NSString *path=content[@"media"][@"path"];
-        if (path.isAbsolutePath) item[@"path"]=path;
+        // A preview texture is never an original file. Keep it out of the
+        // native Quick Look gallery and the list of exportable paths.
+        if (path.isAbsolutePath && !sharedPreviewOnly(record)) item[@"path"]=path;
     }
     return item;
 }
@@ -168,6 +189,23 @@ static MWRow *sharedRow(MWRow *record, NSInteger section, NSDateFormatter *dates
 static BOOL sharedMatches(MWRow *row,NSString *query) {
     return !query.length || [row[@"heading"] localizedStandardContainsString:query] ||
         [row[@"detail"] localizedStandardContainsString:query] || [row[@"date"] localizedStandardContainsString:query];
+}
+
+static NSString *sharedTransferText(MWAppleFetchStatus status) {
+    switch (status) {
+        case MWFetchQueued: return MWL(@"Queued");
+        case MWFetchPaused: return MWL(@"Messages requests paused");
+        case MWFetchRequesting: return MWL(@"Requesting from Messages…");
+        case MWFetchArrived: return MWL(@"Checking local file…");
+        case MWFetchNoFile: return MWL(@"Messages returned no file");
+        case MWFetchTimedOut: return MWL(@"Messages request timed out");
+        case MWFetchUnsupported: return MWL(@"Messages downloads unavailable");
+        case MWFetchWorkerError: return MWL(@"Download helper unavailable");
+        case MWFetchPathUnavailable: return MWL(@"Local folder unavailable");
+        case MWFetchNoSpace: return MWL(@"Not enough disk space");
+        case MWFetchFailed: return MWL(@"Couldn’t request this file");
+        case MWFetchIdle: return MWL(@"Not downloaded from Messages");
+    }
 }
 
 @interface MWSharedCell : NSTableCellView
@@ -224,6 +262,29 @@ static BOOL sharedMatches(MWRow *row,NSString *query) {
         [NSColor.controlAccentColor setStroke]; outline.lineWidth=2; [outline stroke];
     }
     [super drawRect:rect];
+}
+- (void)showTransfer:(MWRow *)item {
+    if (!item[@"appleFetch"] || ![item[@"content"][@"kind"] isEqual:@"text"]) return;
+    MWAppleFetchStatus state=MWAppleFetchState(item[@"appleFetch"]);
+    NSString *status=sharedTransferText(state);
+    NSString *heading=item[@"heading"];
+    if ([heading containsString:@"Not downloaded from Messages"]) {
+        heading=[heading stringByReplacingOccurrencesOfString:@"Not downloaded from Messages" withString:status];
+        self.textField.stringValue=heading;
+    }
+    BOOL active=state==MWFetchRequesting || state==MWFetchArrived;
+    NSString *icon=active ? @"arrow.down.circle" : state==MWFetchQueued ? @"clock" :
+        state==MWFetchPaused ? @"pause.circle" : @"icloud.and.arrow.down";
+    self.imageView.image=MWSymbol(icon,nil,23);
+    self.imageView.contentTintColor=active ? NSColor.controlAccentColor : NSColor.secondaryLabelColor;
+    self.toolTip=[NSString stringWithFormat:@"%@\n%@\n%@",heading,item[@"detail"],item[@"date"]];
+    if (state==MWFetchTimedOut || state==MWFetchPaused) {
+        NSString *info=state==MWFetchPaused ?
+            MWL(@"Two requests timed out. New requests pause for five minutes. Local files can still appear.") :
+            MWL(@"No reply within 12 seconds. This item will update if the file arrives on this Mac.");
+        self.toolTip=[self.toolTip stringByAppendingFormat:@"\n%@",info];
+    }
+    self.accessibilityLabel=self.toolTip;
 }
 - (void)cancelDocumentThumbnail {
     if (_request) [QLThumbnailGenerator.sharedGenerator cancelRequest:_request];
@@ -331,6 +392,7 @@ static char MWSharedPreviewIndex;
     NSProgressIndicator *_spinner;
     NSTextField *_status, *_empty;
     MWThumbnails *_thumbnails;
+    MWPhotoPreviewPanel *_photoPreview;
     __weak QLPreviewPanel *_previewPanel;
     NSMutableArray<NSNumber *> *_previewRows;
     NSInteger _previewIndex;
@@ -341,6 +403,11 @@ static char MWSharedPreviewIndex;
     NSOperationQueue *_queue;
     MWSharedRead _read;
     MWSharedPager *_pager, *_newerPager, *_boundsPager;
+    NSTimer *_appleTimer;
+    NSBlockOperation *_appleCheck;
+    NSMutableDictionary<NSNumber *, MWRow *> *_appleArrivals;
+    NSUInteger _appleOffset, _appleRounds;
+    BOOL _applePublished;
     NSMutableArray *_results;
     NSDateFormatter *_dates;
     NSCache *_posters;
@@ -446,11 +513,47 @@ static char MWSharedPreviewIndex;
     _list.nextKeyView=_size;
     _size.nextKeyView=_mode;
     _mode.nextKeyView=_tabs;
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(transferStateChanged:)
+        name:MWAppleFetchChanged object:nil];
     self.initialFirstResponder=_list;
     [self restoreSize];
     [self layoutBrowser];
     [self center];
     return self;
+}
+- (void)transferStateChanged:(NSNotification *)notification {
+    if (!_apple || !_columns || !self.visible || _failed || !_owner) return;
+    NSRange visible=[_list rowsInRect:_list.visibleRect];
+    if (visible.location==NSNotFound || !visible.length) return;
+    NSString *arrival=notification.userInfo[@"arrivedTransfer"];
+    NSUInteger end=MIN(_rows.count,NSMaxRange(visible)*_columns);
+    for (NSUInteger i=visible.location*_columns;i<end;i++) {
+        MWRow *item=_rows[i];
+        if (!item[@"appleFetch"]) continue;
+        MWSharedCell *cell=[_list viewAtColumn:i%_columns row:i/_columns makeIfNecessary:NO];
+        [cell showTransfer:item];
+        if (arrival.length && [item[@"appleFetch"][@"transfer"] isEqual:arrival] &&
+            item[@"appleRefresh"] && item[@"appleGUID"] && !_busy && [self canCheckAppleItems]) {
+            if (!_appleArrivals) _appleArrivals=[NSMutableDictionary dictionary];
+            _appleArrivals[@(i)]=item;
+        }
+    }
+    // Defer to the active read (or the initial viewport settle) when necessary.
+    if (arrival.length && _applePublished && _appleArrivals.count) [self checkVisibleAppleItems];
+}
+- (void)visibleAppleItemsSettled:(NSArray<MWRow *> *)items {
+#if !MW_DEMO
+    __weak typeof(self) weak=self;
+    __weak MWAppleHistory *source=_apple;
+    BOOL (^allowed)(void)=^BOOL{
+        MWSharedSheet *sheet=weak;
+        MWAccount *account=sheet.owner;
+        return account && !account.demo && source && source==sheet.apple &&
+            [account.store visible:sheet.chat] && ![account.store.chats[sheet.chat][@"locked"] boolValue] &&
+            ![account.blocked containsObject:sheet.chat] && MWAutoMediaEnabled(Prefs,account.uid);
+    };
+    MWAppleVisibleDownloads(self,allowed() ? items : @[],allowed);
+#endif
 }
 #include "MWSharedViews.inc"
 
@@ -476,7 +579,7 @@ static char MWSharedPreviewIndex;
             MWRow *row=sharedRow(record,i,_dates,_owner.store);
             if (row) { [self cachePoster:record forItem:row]; [rows addObject:row]; }
         }
-        [sections addObject:rows];
+        [sections addObject:rows.reverseObjectEnumerator.allObjects];
         BOOL cut=[event[[key stringByAppendingString:@"_truncated"]] boolValue];
         [truncated addObject:@(cut)];
         if (rows.count && first<0) first=i;
@@ -526,6 +629,7 @@ static char MWSharedPreviewIndex;
     return pager;
 }
 - (void)cancelSharedReads {
+    [self stopAppleChecks];
     _pager.cancelled=_newerPager.cancelled=_boundsPager.cancelled=YES;
     [_queue cancelAllOperations];
     _pager=_newerPager=_boundsPager=nil;
@@ -557,7 +661,7 @@ static char MWSharedPreviewIndex;
             if (!batch.count && bounds.more) { [sheet readFirstTimestamp]; return; }
             sheet->_boundsPager=nil;
             [sheet setDialFirst:[batch.firstObject[@"timestamp"] longLongValue]
-                           last:[sheet->_rows.firstObject[@"timestamp"] longLongValue]];
+                           last:[sheet->_rows.lastObject[@"timestamp"] longLongValue]];
         });
     }}];
 }
@@ -595,12 +699,17 @@ static char MWSharedPreviewIndex;
         [self resetResults:@"" at:timestamp];
         return;
     }
-    // Search results and demo snapshots are complete, newest first.
+    // Search results and demo snapshots are complete. Match the first
+    // item on or after the requested date, including timestamp ties.
     if (!_rows.count) return;
-    NSUInteger row=0;
-    if (timestamp==1) row=_rows.count-1;
-    else if (timestamp>1) {
-        while (row+1<_rows.count && [_rows[row+1][@"timestamp"] longLongValue]>=timestamp) row++;
+    NSUInteger row=timestamp ? 0 : _rows.count-1;
+    if (timestamp>1) {
+        NSUInteger end=_rows.count-1;
+        while (row<end) {
+            NSUInteger mid=row+(end-row)/2;
+            if ([_rows[mid][@"timestamp"] longLongValue]<timestamp) row=mid+1;
+            else end=mid;
+        }
     }
     [self selectItem:row scroll:YES];
     [_yearDial highlightTimestamp:[_rows[row][@"timestamp"] longLongValue]];
@@ -639,13 +748,14 @@ static char MWSharedPreviewIndex;
 }
 - (void)sharedScrolled:(NSNotification *)notification {
     if (_reflowing || !_rows.count) return;
+    if (notification) [self appleViewportChanged];
     NSRange visible=[_list rowsInRect:_list.visibleRect];
     NSInteger first=[self firstVisibleItem];
     if (first<0 || first>=(NSInteger)_rows.count || !visible.length) return;
     [_yearDial highlightTimestamp:[_rows[first][@"timestamp"] longLongValue]];
     if (_busy || !_pager || _pager.query.length) return;
-    if (_moreNewer && first<16) [self readDirection:YES];
-    else if (_more && NSMaxRange(visible)>[self tableRow:MAX(0,(NSInteger)_rows.count-16)]) [self readMore];
+    if (_more && first<16) [self readMore];
+    else if (_moreNewer && NSMaxRange(visible)>[self tableRow:MAX(0,(NSInteger)_rows.count-16)]) [self readDirection:YES];
 }
 - (void)appendBatch:(NSArray *)batch newer:(BOOL)newer {
     _examined+=batch.count;
@@ -653,6 +763,7 @@ static char MWSharedPreviewIndex;
     if (newer) _moreNewer=batch && _newerPager.more;
     else _more=batch && _pager.more;
     if (_failed) {
+        [self stopAppleChecks];
         // Access can be withdrawn between pages. Never keep displaying a
         // linked number's old rows or preview after the worker refuses a read.
         _more=_moreNewer=NO;
@@ -677,9 +788,9 @@ static char MWSharedPreviewIndex;
     if (accepted.count) {
         NSInteger selection=[self selectedItem];
         NSPoint origin=_list.visibleRect.origin;
-        // Newer scans run oldest first, reversing source order on ties.
-        // Reverse the whole batch for display and preserve the visible row.
-        if (newer) {
+        // Only older pages arrive in reverse chronological order. Keep
+        // the same item at the same height while inserting above it.
+        if (!newer) {
             NSInteger anchor=before ? MAX(0,[self firstVisibleItem]) : 0;
             CGFloat top=before ? NSMinY([_list rectOfRow:[self tableRow:anchor]]) : 0;
             [_results insertObjects:accepted.reverseObjectEnumerator.allObjects
@@ -701,7 +812,7 @@ static char MWSharedPreviewIndex;
             }
         }
         if (!before) {
-            NSInteger initial=newer ? _rows.count-1 : 0;
+            NSInteger initial=newer ? 0 : _rows.count-1;
             [self selectItem:initial scroll:YES];
             [_yearDial highlightTimestamp:[_rows[initial][@"timestamp"] longLongValue]];
             if (!_pager.query.length && !_pager.at && _more) {
@@ -713,11 +824,11 @@ static char MWSharedPreviewIndex;
         }
     }
     if (!_failed && !_more && !_moreNewer && !_boundsPager)
-        [self setDialFirst:[_rows.lastObject[@"timestamp"] longLongValue] last:[_rows.firstObject[@"timestamp"] longLongValue]];
+        [self setDialFirst:[_rows.firstObject[@"timestamp"] longLongValue] last:[_rows.lastObject[@"timestamp"] longLongValue]];
     [self updateCount];
     [self updateActions];
     if (_previewRows && accepted.count) {
-        if (newer) {
+        if (!newer) {
             [_previewRows removeAllObjects];
             [self addPreviewRowsFrom:0];
             NSUInteger index=[_previewRows indexOfObject:@([self selectedItem])];
@@ -737,6 +848,7 @@ static char MWSharedPreviewIndex;
     if (!_busy) {
         [_spinner stopAnimation:nil];
         [self layoutStatus];
+        [self appleViewportChanged];
     }
 }
 - (void)controlTextDidChange:(NSNotification *)notification { [self changed:nil]; }
@@ -755,12 +867,12 @@ static char MWSharedPreviewIndex;
     }]];
     [_list reloadData];
     if (_rows.count) {
-        [self selectItem:0 scroll:YES];
+        [self selectItem:_rows.count-1 scroll:YES];
     } else [_list deselectAll:nil];
     _empty.hidden=_rows.count>0;
     _empty.stringValue=query.length ? MWL(@"No matches in this category.") : @[MWL(@"No shared photos or videos."),MWL(@"No shared files."),MWL(@"No shared links.")][i];
     [self updateActions];
-    [self setDialFirst:[_rows.lastObject[@"timestamp"] longLongValue] last:[_rows.firstObject[@"timestamp"] longLongValue]];
+    [self setDialFirst:[_rows.firstObject[@"timestamp"] longLongValue] last:[_rows.lastObject[@"timestamp"] longLongValue]];
     NSString *count=[NSString stringWithFormat:@"%lu %@",(unsigned long)_rows.count,_rows.count==1?@"item":@"items"];
     _status.stringValue=_truncated[i].boolValue ? [count stringByAppendingFormat:@"  ·  Most recent %lu only",(unsigned long)original.count] : count;
 }
@@ -770,10 +882,7 @@ static char MWSharedPreviewIndex;
     if (col==NSNotFound || col>=_columns) return nil;
     row=row*_columns+col;
     if (row>=_rows.count) return nil;
-    if (!_reflowing) {
-        if (row+20>=_rows.count) [self readMore];
-        else if (row<16 && _moreNewer) [self readDirection:YES];
-    }
+    if (!_reflowing) [self prefetchAround:row];
     MWSharedCell *cell=[table makeViewWithIdentifier:@"shared" owner:nil] ?: [[MWSharedCell alloc] initWithFrame:NSMakeRect(0,0,column.width,56)];
     MWRow *item=_rows[row];
     cell.grid=[self grid];
@@ -784,9 +893,12 @@ static char MWSharedPreviewIndex;
     [cell cancelDocumentThumbnail];
     [_thumbnails detach:cell.imageView];
     cell.imageView.toolTip=nil;
+    cell.imageView.contentTintColor=nil;
     cell.imageView.image=MWSymbol(item[@"symbol"],nil,19);
     NSURL *url=localAttachment(item);
-    if (url && [item[@"kind"] isEqual:@"document"]) {
+    if (sharedPreviewOnly(item)) {
+        [_thumbnails load:item into:cell.imageView];
+    } else if (url && [item[@"kind"] isEqual:@"document"]) {
         [cell loadDocument:url scale:self.backingScaleFactor appleContent:item[@"content"]];
     } else if (url && ![item[@"kind"] isEqual:@"audio"]) {
         [_thumbnails load:item[@"apple"] ? item : @{@"content":@{@"kind":item[@"kind"],@"media":@{@"path":item[@"path"]}}} into:cell.imageView];
@@ -799,11 +911,14 @@ static char MWSharedPreviewIndex;
     NSString *heading=item[@"heading"];
     if (cell.grid && [item[@"date"] length] &&
         ([heading isEqual:MWL(@"Photo")] || [heading isEqual:MWL(@"Video")])) heading=item[@"date"];
+    if (cell.grid && sharedPreviewOnly(item))
+        heading=[NSString stringWithFormat:@"%@ · %@",sharedVideoStill(item) ? MWL(@"Video still") : MWL(@"Preview only"),heading];
     cell.textField.stringValue=heading;
     cell.detail.stringValue=item[@"detail"];
     cell.date.stringValue=item[@"date"];
     cell.toolTip=[NSString stringWithFormat:@"%@\n%@\n%@",item[@"heading"],item[@"detail"],item[@"date"]];
     cell.accessibilityLabel=cell.toolTip;
+    [cell showTransfer:item];
     return cell;
 }
 - (void)tableView:(NSTableView *)table didRemoveRowView:(NSTableRowView *)view forRow:(NSInteger)row {
@@ -816,7 +931,7 @@ static char MWSharedPreviewIndex;
 }
 - (void)tableViewSelectionDidChange:(NSNotification *)notification {
     [self updateActions];
-    if (_movingPreview || !_previewRows) return;
+    if (_movingPreview || (!_previewRows && !_photoPreview.visible)) return;
     _advancePreview=NO;
     if ([self canLook]) [self previewRow:[self selectedItem]];
     else [self hidePreview];
@@ -829,6 +944,10 @@ static char MWSharedPreviewIndex;
     for (NSUInteger i=start;i<_rows.count;i++)
         if (_rows[i][@"path"]) [_previewRows addObject:@(i)];
 }
+- (void)prefetchAround:(NSInteger)row {
+    if (_more && row<20) [self readMore];
+    else if (_moreNewer && row+16>=_rows.count) [self readDirection:YES];
+}
 - (void)syncSelection:(NSInteger)index {
     if (index<0 || index>=(NSInteger)_previewRows.count) return;
     _previewIndex=index;
@@ -836,8 +955,7 @@ static char MWSharedPreviewIndex;
     _movingPreview=YES;
     if ([self selectedItem]!=row) [self selectItem:row scroll:YES];
     _movingPreview=NO;
-    if (row+20>=_rows.count) [self readMore];
-    else if (row<16 && _moreNewer) [self readDirection:YES];
+    [self prefetchAround:row];
 }
 - (void)reloadPreview {
     QLPreviewPanel *panel=_previewPanel;
@@ -860,13 +978,22 @@ static char MWSharedPreviewIndex;
 }
 - (void)previewRow:(NSInteger)row {
     if (row<0 || row>=(NSInteger)_rows.count) return;
-    if (!_owner || !localAttachment(_rows[row])) {
+    if (!_owner || !sharedCanPreview(_rows[row])) {
         [self hidePreview];
         [self updateActions];
         NSBeep();
         return;
     }
     if (![self makeFirstResponder:_list]) return;
+    if (_photoPreview || sharedPreviewOnly(_rows[row])) [self hidePreview];
+    if (sharedPreviewOnly(_rows[row])) {
+        [self selectItem:row scroll:YES];
+        _photoPreview=[[MWPhotoPreviewPanel alloc] initWithMessage:_rows[row] loader:_thumbnails screen:self.screen];
+        __weak typeof(self) weak=self;
+        _photoPreview.step=^(NSInteger direction){ [weak stepPreview:direction]; };
+        [_photoPreview makeKeyAndOrderFront:nil];
+        return;
+    }
     if (!_previewRows) {
         _previewRows=[NSMutableArray array];
         [self addPreviewRowsFrom:0];
@@ -907,6 +1034,8 @@ static char MWSharedPreviewIndex;
     _advancePreview=NO;
 }
 - (void)hidePreview {
+    [_photoPreview close];
+    _photoPreview=nil;
     QLPreviewPanel *panel=_previewPanel;
     _advancePreview=NO;
     _previewRows=nil;
@@ -941,21 +1070,29 @@ static char MWSharedPreviewIndex;
     return [self convertRectToScreen:[image convertRect:image.bounds toView:nil]];
 }
 - (void)togglePreview:(id)sender {
-    if (_previewRows) [self hidePreview];
+    if (_previewRows || _photoPreview.visible) [self hidePreview];
     else [self previewRow:[self selectedItem]];
 }
 - (void)stepPreview:(NSInteger)direction {
-    if (!_previewRows) return;
     _advancePreview=NO;
-    for (NSInteger i=_previewIndex+direction;i>=0 && i<(NSInteger)_previewRows.count;i+=direction) {
-        if (!localAttachment(_rows[_previewRows[i].integerValue])) continue;
-        [self syncSelection:i];
-        if (_previewPanel.currentController==self) _previewPanel.currentPreviewItemIndex=i;
+    if ((!_previewRows && !_photoPreview.visible) || !direction) return;
+    // Use browser order, including previews that have no exportable URL.
+    NSInteger row=[self selectedItem];
+    if (row<0) return;
+    for (NSInteger i=row+direction;i>=0 && i<(NSInteger)_rows.count;i+=direction) {
+        if (!sharedCanPreview(_rows[i])) continue;
+        // Keep an already open native gallery alive when moving between
+        // originals. Only a change of viewer needs a new presentation.
+        NSUInteger index=_previewRows ? [_previewRows indexOfObject:@(i)] : NSNotFound;
+        if (index!=NSNotFound) {
+            [self syncSelection:index];
+            if (_previewPanel.currentController==self) _previewPanel.currentPreviewItemIndex=index;
+        } else [self previewRow:i];
         return;
     }
-    if (direction>0 ? _more : _moreNewer) {
+    if (direction>0 ? _moreNewer : _more) {
         _advancePreview=direction;
-        [self readDirection:direction<0];
+        [self readDirection:direction>0];
     }
 }
 - (BOOL)previewPanel:(QLPreviewPanel *)panel handleEvent:(NSEvent *)event {
@@ -1045,7 +1182,7 @@ static char MWSharedPreviewIndex;
     return NO;
 }
 - (void)cancelOperation:(id)sender {
-    if (_previewRows && !sender) { [self hidePreview]; return; }
+    if ((_previewRows || _photoPreview.visible) && !sender) { [self hidePreview]; return; }
     [self hidePreview];
     [self performClose:nil];
 }

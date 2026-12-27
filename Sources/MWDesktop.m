@@ -130,6 +130,8 @@
     [edit addItem:NSMenuItem.separatorItem];
     [edit addItemWithTitle:MWL(@"Search Chats") action:@selector(find:) keyEquivalent:@"k"].target=self;
     NSMenuItem *find=[edit addItemWithTitle:MWL(@"Find in Chat") action:@selector(find:) keyEquivalent:@"f"]; find.tag=1; find.target=self;
+    NSMenuItem *all=[edit addItemWithTitle:MWL(@"Find in All Chats") action:@selector(find:) keyEquivalent:@"f"];
+    all.tag=2; all.target=self; all.keyEquivalentModifierMask=NSEventModifierFlagCommand|NSEventModifierFlagOption;
     NSMenu *view=section(MWL(@"View"));
     NSMenuItem *toggle=[view addItemWithTitle:MWL(@"Toggle Dark Mode") action:@selector(toggleDarkMode:) keyEquivalent:@"d"];
     toggle.target=self;
@@ -235,7 +237,7 @@
     if (_locked) return;
     NSAlert *alert=[NSAlert new]; alert.messageText=MWL(@"Keyboard shortcuts");
     NSMutableArray *lines=[NSMutableArray array];
-    for (NSArray *row in @[@[@"⌘K / ⇧⌘F",@"Search chats"],@[@"⌘F",@"Find in Chat"],@[@"⌘J",@"Jump to Year…"],@[@"⌘L",@"Focus the message input"],@[@"⌃2",@"Go to the message list"],@[@"⌘B",@"Collapse or expand the chat list"],@[@"⌘E",@"Archive or unarchive the open chat"],@[@"⌥↑ / ⌥↓",@"Previous / next chat"],@[@"⇧⌘1–4",@"Chats, calls, updates, communities"],@[@"R / E / C / F",@"Reply, react, copy, forward"],@[@"G",@"Go to the replied message (in the message list)"],@[@"⇧F10",@"Message menu (in the message list)"],@[@"⌘+ / ⌘− / ⌘0",@"Zoom in / out"],@[@"⇧⌘D",@"Toggle Dark Mode"],@[@"⇧⌘L",@"Lock macWhatsApp"]])
+    for (NSArray *row in @[@[@"⌘K / ⇧⌘F",@"Search chats"],@[@"⌘F",@"Find in Chat"],@[@"⌥⌘F",@"Find in All Chats"],@[@"⌘J",@"Jump to Year…"],@[@"⌘L",@"Focus the message input"],@[@"⌃2",@"Go to the message list"],@[@"⌘B",@"Collapse or expand the chat list"],@[@"⌘E",@"Archive or unarchive the open chat"],@[@"⌥↑ / ⌥↓",@"Previous / next chat"],@[@"⇧⌘1–4",@"Chats, calls, updates, communities"],@[@"R / E / C / F",@"Reply, react, copy, forward"],@[@"G",@"Go to the replied message (in the message list)"],@[@"⇧F10",@"Message menu (in the message list)"],@[@"⌘+ / ⌘− / ⌘0",@"Zoom in / out"],@[@"⇧⌘D",@"Toggle Dark Mode"],@[@"⇧⌘L",@"Lock macWhatsApp"]])
         [lines addObject:[NSString stringWithFormat:@"%@    %@",row[0],MWL(row[1])]];
     alert.informativeText=[lines componentsJoinedByString:@"\n\n"]; [alert runModal];
 }

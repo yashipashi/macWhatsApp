@@ -1,6 +1,7 @@
 // Synthetic files only. Never open a user's archive or contact a link.
 #import "MWAppleAttachment.h"
 #import "MWSharedExport.h"
+#import "ApplePreviewFixture.h"
 #import <assert.h>
 #import <sys/stat.h>
 
@@ -61,6 +62,10 @@ int main(void) {
             reject(@{@"url":bad},location);
         assert([[NSDictionary dictionaryWithContentsOfURL:location error:NULL][@"URL"] isEqual:link[@"url"]]);
         assert([fm contentsOfDirectoryAtPath:dir.path error:NULL].count==5);
+        NSDictionary *preview=MWTestPreviewContent(dir);
+        reject(@{@"apple":@YES,@"content":preview,@"path":preview[@"media"][@"path"]},dest);
+        reject(@{@"appleContent":preview,@"path":preview[@"media"][@"path"]},dest);
+        assert([[NSData dataWithContentsOfURL:dest] isEqual:data]);
         assert([fm removeItemAtURL:dir error:NULL]);
         puts("PASS shared Save As copies, Messages identity, web locations and atomic failure handling");
     }

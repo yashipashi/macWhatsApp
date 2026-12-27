@@ -50,6 +50,15 @@ static MWRow *reaction(NSString *sender, NSString *emoji) {
     [source seed];
     a.route([source initialEvents]);
 }
++ (NSArray<MWRow *> *)searchRows:(MWAccount *)account {
+    MWDemo *source=objc_getAssociatedObject(account,&MWDemoKey);
+    if (!source || !account.demo) return @[];
+    NSMutableArray *rows=[NSMutableArray array];
+    for (NSString *jid in source->_history)
+        if ([account.store visible:jid] && ![account.store.chats[jid][@"locked"] boolValue])
+            [rows addObjectsFromArray:source->_history[jid]];
+    return [rows sortedArrayUsingDescriptors:@[[NSSortDescriptor sortDescriptorWithKey:@"timestamp" ascending:YES]]];
+}
 + (void)handle:(MWRow *)command account:(MWAccount *)a {
     MWDemo *source = objc_getAssociatedObject(a, &MWDemoKey);
     if (!source || !a.demo || !command) return;

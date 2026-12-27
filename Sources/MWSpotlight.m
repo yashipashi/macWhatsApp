@@ -23,13 +23,28 @@ static dispatch_queue_t Writer(void) {
     return queue;
 }
 
-static BOOL Submit(CSSearchableIndex *index, NSArray *items, NSString *removeDomain) {
+static NSError *Submit(CSSearchableIndex *index, NSArray *items, NSString *removeDomain) {
+    if (!index) return [NSError errorWithDomain:CSIndexErrorDomain code:CSIndexErrorCodeIndexUnavailableError userInfo:nil];
     dispatch_semaphore_t done=dispatch_semaphore_create(0);
-    __block BOOL ok=NO;
-    void (^completion)(NSError *)=^(NSError *error){ ok=error==nil; dispatch_semaphore_signal(done); };
+    __block NSError *failure;
+    void (^completion)(NSError *)=^(NSError *error){ failure=error; dispatch_semaphore_signal(done); };
     if (removeDomain) [index deleteSearchableItemsWithDomainIdentifiers:@[removeDomain] completionHandler:completion];
     else [index indexSearchableItems:items completionHandler:completion];
-    return !dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,30*NSEC_PER_SEC)) && ok;
+    if (dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,30*NSEC_PER_SEC)))
+        return [NSError errorWithDomain:NSPOSIXErrorDomain code:ETIMEDOUT userInfo:nil];
+    return failure;
+}
+
+// Only retry an idempotent removal when the service explicitly rejected it
+// as transient. A timeout is ambiguous. Do not journal any new data after it.
+static NSError *Remove(CSSearchableIndex *index,NSString *domain) {
+    for (NSUInteger attempt=0;;attempt++) {
+        NSError *error=Submit(index,nil,domain);
+        if (!error || attempt>=2 || ![error.domain isEqual:CSIndexErrorDomain] ||
+            (error.code!=CSIndexErrorCodeRemoteConnectionError &&
+             error.code!=CSIndexErrorCodeIndexUnavailableError)) return error;
+        [NSThread sleepForTimeInterval:attempt ? 2.0 : .5];
+    }
 }
 
 static NSString *Tag(NSString *value) {
@@ -145,6 +160,8 @@ static CSSearchableItem *Item(NSDictionary *row, NSDictionary *source, NSString 
 @property (nonatomic,copy) MWSpotlightUpdate update;
 @property CSSearchableIndex *index;
 @property NSString *account;
+@property BOOL startEmpty;
+@property NSError *removalFailure;
 - (void)enqueue:(NSArray *)chats replace:(BOOL)replace;
 @end
 
@@ -173,8 +190,9 @@ static CSSearchableItem *Item(NSDictionary *row, NSDictionary *source, NSString 
     NSTimeInterval now=NSProcessInfo.processInfo.systemUptime;
     if (!done && now-_reported<.35) return;
     _reported=now;
-    NSDictionary *progress=@{@"indexed":@(_indexed),@"chats":@(_completed),@"total":@(_total),
-                              @"failed":@(failed),@"done":@(done)};
+    NSMutableDictionary *progress=[@{@"indexed":@(_indexed),@"chats":@(_completed),@"total":@(_total),
+                              @"failed":@(failed),@"done":@(done)} mutableCopy];
+    if (_removalFailure) progress[@"removalFailure"]=_removalFailure;
     dispatch_async(dispatch_get_main_queue(),^{
         if (!self.cancelled && self.update) self.update(progress);
     });
@@ -182,7 +200,7 @@ static CSSearchableItem *Item(NSDictionary *row, NSDictionary *source, NSString 
 
 - (BOOL)flush {
     if (!_batch.count) return YES;
-    if (![self allowed] || !Submit(_index,_batch.copy,nil)) return NO;
+    if (![self allowed] || Submit(_index,_batch.copy,nil)) return NO;
     _indexed+=_batch.count;
     [_batch removeAllObjects];
     _textSize=0;
@@ -272,7 +290,7 @@ static CSSearchableItem *Item(NSDictionary *row, NSDictionary *source, NSString 
             return [item.domainIdentifier isEqual:domain];
         }];
         [_batch removeObjectsAtIndexes:stale];
-        if (!Submit(_index,nil,domain)) return NO;
+        if (Remove(_index,domain)) return NO;
     }
     if (remove) return YES;
     if (![self scan:source domain:domain apple:nil edge:nil]) return NO;
@@ -290,7 +308,11 @@ static CSSearchableItem *Item(NSDictionary *row, NSDictionary *source, NSString 
 }
 
 - (BOOL)drain:(BOOL)replace {
-    if (self.cancelled || (replace && !Submit(_index,nil,HistoryDomain))) return NO;
+    if (self.cancelled) return NO;
+    if (replace && !_startEmpty) {
+        _removalFailure=Remove(_index,HistoryDomain);
+        if (_removalFailure || self.cancelled) return NO;
+    }
     if (!_account.length || !self.archive || ![self allowed]) return NO;
     _owner=Tag(_account);
     if (replace) _edges=[NSMutableDictionary dictionary];
@@ -358,7 +380,7 @@ static CSSearchableItem *Item(NSDictionary *row, NSDictionary *source, NSString 
             if (!ok) {
                 // A stale session, failed permission check or interrupted
                 // scan cannot leave a partially refreshed privacy snapshot.
-                Submit(self.index,nil,HistoryDomain);
+                if (!self.removalFailure) self.removalFailure=Remove(self.index,HistoryDomain);
                 self->_indexed=0;
             }
             [self report:YES failed:!ok];
@@ -375,6 +397,8 @@ static CSSearchableItem *Item(NSDictionary *row, NSDictionary *source, NSString 
 @implementation MWSpotlight {
     CSSearchableIndex *_index;
     MWIndexJob *_job;
+    BOOL _empty;
+    NSMutableArray *_removalCallbacks;
     BOOL (^_authorization)(void);
 }
 
@@ -393,8 +417,11 @@ static CSSearchableItem *Item(NSDictionary *row, NSDictionary *source, NSString 
 }
 - (void)replaceAccount:(NSString *)account chats:(NSArray *)chats archive:(MWConversationArchive)archive
                  apple:(MWSpotlightApple)apple update:(MWSpotlightUpdate)update {
+    if (_removalCallbacks) return; // caller must wait for acknowledgement
     _job.cancelled=YES;
     MWIndexJob *job=_job=[MWIndexJob new];
+    job.startEmpty=_empty;
+    _empty=NO;
     job.account=account.copy;
     job.index=_index;
     job.archive=archive;
@@ -417,12 +444,21 @@ static CSSearchableItem *Item(NSDictionary *row, NSDictionary *source, NSString 
     _job=nil;
     _authorization=nil;
 }
-- (void)purge:(void (^)(BOOL))completion {
+- (void)purge:(void (^)(NSError *))completion {
     [self cancel];
-    CSSearchableIndex *index=_index;
+    if (_removalCallbacks) {
+        [_removalCallbacks addObject:[completion copy]];
+        return;
+    }
+    _removalCallbacks=[NSMutableArray arrayWithObject:[completion copy]];
     dispatch_async(Writer(),^{
-        BOOL ok=Submit(index,nil,HistoryDomain);
-        if (completion) dispatch_async(dispatch_get_main_queue(),^{ completion(ok); });
+        NSError *error=Remove(self->_index,HistoryDomain);
+        dispatch_async(dispatch_get_main_queue(),^{
+            self->_empty=error==nil;
+            NSArray *callbacks=self->_removalCallbacks;
+            self->_removalCallbacks=nil;
+            for (void (^callback)(NSError *) in callbacks) callback(error);
+        });
     });
 }
 

@@ -87,5 +87,18 @@ cp Resources/Info.plist "$tmp/Resources/"
     policy verify-preview "$app"
     [[ ! -e "$signed" && -z $(find build -name 'sign-preview.*' -print -quit) ]]
     echo "PASS signing a preview refuses missing pins, unexpected links, altered resources or absent identities and preserves the original"
+    mkdir -p "$(dirname "$signed")"
+    mv "$app" "$signed"
+    reject bash SignPreview.command
+    grep -q 'Signed archive reader required' rejected.log
+    plutil -replace CFBundleVersion -string 0 "$signed/Contents/Info.plist"
+    reject bash SignPreview.command
+    grep -q 'does not match build' rejected.log
+    plutil -replace CFBundleVersion -string "$number" "$signed/Contents/Info.plist"
+    plutil -insert MWArchiveClient -string v2 "$signed/Contents/Info.plist"
+    /usr/bin/codesign --force --options runtime --sign - "$signed"
+    reject bash SignPreview.command
+    ! grep -q 'Checking the signed reader' rejected.log || exit 1
+    echo "PASS relaunch rejects stale versions, disabled readers and ad hoc copies before invoking the app"
     echo "PASS signing policy, bundle identifier, invalid pins, rejected ad hoc replacement and retained configuration"
 )

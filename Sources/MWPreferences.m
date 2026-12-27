@@ -269,7 +269,7 @@ static CGFloat fontRowCenter(NSUInteger row) { return 262-76*row; }
     [self refreshAppearanceControls];
     _plus.identifier=_emoji.identifier=nil;
     _search.placeholderString=_search.accessibilityLabel=MWL(@"Search chats");
-    _chatSearch.placeholderString=_chatSearch.accessibilityLabel=MWL(@"Find in Chat");
+    [self refreshSearchScope];
     _input.accessibilityLabel=MWLC(@"composer field",@"Message");
     _emptyTitle.stringValue=MWL(@"Your messages");
     _emptyHint.stringValue=MWL(@"Select a conversation or press ⌘N to start a chat.");
@@ -393,7 +393,7 @@ static CGFloat fontRowCenter(NSUInteger row) { return 262-76*row; }
     NSButton *automatic=check(data,@"Automatically download media up to 64 MiB",@"AutoMedia",
                               MWAutoMediaEnabled(Prefs, _active.uid),self,244);
     automatic.enabled=!_demo;
-    automatic.toolTip=MWL(@"Downloads visible media to the account folder or cache. When idle, also fetches one nearby photo, video or sticker up to 5 MiB. Visible stickers can load even when this is off.");
+    automatic.toolTip=MWL(@"Downloads visible WhatsApp media and requests individual visible attachments from Messages on this Mac. WhatsApp may also fetch one nearby item up to 5 MiB. Visible stickers can load even when this is off.");
     action(data,@"Check storage",self,@selector(checkStorage:),16,204,191).enabled=!_demo;
     action(data,@"Clear media cache…",self,@selector(clearCache:),216,204,210).enabled=!_demo;
     check(data,@"Keep chats archived when new messages arrive",@"KeepArchived",![Prefs boolForKey:[_active.uid stringByAppendingString:@".Unarchive"]],self,171).enabled=!_demo;

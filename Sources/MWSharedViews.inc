@@ -1,4 +1,4 @@
-// Shared list and thumbnail layouts use the same paged, newest-first result.
+// Shared list and thumbnail layouts use the same chronological result.
 // The table recycles a row of cells at a time. Indexes outside this file
 // identify items, so a resize cannot redirect Quick Look or a context action.
 - (BOOL)grid { return _mode.selectedSegment==1; }
@@ -31,11 +31,11 @@
     if (item<0) return;
     NSInteger old=[self selectedItem];
     [self selectItem:item scroll:NO];
-    if (old!=item && _previewRows && [self tableRow:old]==[self tableRow:item])
+    if (old!=item && (_previewRows || _photoPreview.visible) && [self tableRow:old]==[self tableRow:item])
         [self previewRow:item];
 }
 - (BOOL)canOpen { return !_failed && [self selectedItem]>=0; }
-- (BOOL)canLook { return [self canOpen] && localAttachment(_rows[[self selectedItem]])!=nil; }
+- (BOOL)canLook { return [self canOpen] && sharedCanPreview(_rows[[self selectedItem]]); }
 - (void)updateActions {
     if (![self grid] || _reflowing) return;
     NSInteger selected=[self selectedItem];
@@ -118,6 +118,7 @@
     _movingPreview=moving;
     _reflowing=NO;
     [self updateActions];
+    [self appleViewportChanged];
 }
 - (NSMenu *)menuAtPoint:(NSPoint)point {
     NSInteger index=[self itemAtPoint:point];
@@ -133,8 +134,17 @@
     NSMenuItem *jump=[menu addItemWithTitle:MWL(@"Go to Message") action:@selector(openMessage:) keyEquivalent:@""];
     for (NSMenuItem *item in @[look,save,jump]) { item.target=self; item.representedObject=row; }
     look.enabled=[self canLook];
-    save.enabled=look.enabled || [row[@"url"] length]>0;
+    save.enabled=!sharedPreviewOnly(row) && (look.enabled || [row[@"url"] length]>0);
+    if (sharedPreviewOnly(row)) save.toolTip=sharedVideoStill(row) ?
+        MWL(@"Original video unavailable on this Mac") : MWL(@"Full-size photo unavailable on this Mac");
     jump.enabled=[self canOpen];
+    if (row[@"appleRefresh"] || sharedPreviewOnly(row)) {
+        NSMenuItem *open=[menu addItemWithTitle:MWMessagesURL(row) ? MWL(@"Open in Messages") : MWL(@"Open Messages")
+            action:@selector(showInMessages:) keyEquivalent:@""];
+        open.target=self;
+        open.representedObject=row;
+        open.enabled=jump.enabled;
+    }
     return menu;
 }
 - (NSInteger)targetItem:(id)sender {
@@ -145,10 +155,176 @@
     return [self selectedItem];
 }
 - (void)quickLookItem:(id)sender { [self previewRow:[self targetItem:sender]]; }
+// Only settled, visible Apple items are eligible. Cancel the previous pass
+// as soon as the viewport changes, including in-flight reads after a jump.
+- (BOOL)canCheckAppleItems {
+    return _apple && _pager && _pager.section!=2 && !_failed && _owner && _rows.count &&
+        self.visible && !self.miniaturized && (self.occlusionState & NSWindowOcclusionStateVisible);
+}
+- (void)clearApplePass {
+    [_appleCheck cancel];
+    _appleCheck=nil;
+    _appleArrivals=nil;
+    if (_applePublished) {
+        _applePublished=NO;
+        [self visibleAppleItemsSettled:@[]];
+    }
+    _appleOffset=_appleRounds=0;
+}
+- (void)stopAppleChecks {
+    [_appleTimer invalidate];
+    _appleTimer=nil;
+    [self clearApplePass];
+}
+- (void)scheduleAppleCheck:(NSTimeInterval)delay {
+    if (_appleTimer) {
+        _appleTimer.fireDate=[NSDate dateWithTimeIntervalSinceNow:delay];
+        return;
+    }
+    __weak typeof(self) weak=self;
+    _appleTimer=[NSTimer scheduledTimerWithTimeInterval:delay repeats:NO block:^(NSTimer *timer) {
+        MWSharedSheet *sheet=weak;
+        if (!sheet || timer!=sheet->_appleTimer) return;
+        sheet->_appleTimer=nil;
+        [sheet checkVisibleAppleItems];
+    }];
+}
+- (void)appleViewportChanged {
+    if (!_apple) return;
+    [self clearApplePass];
+    if (!_busy && [self canCheckAppleItems]) [self scheduleAppleCheck:.45];
+}
+- (void)windowDidBecomeKey:(NSNotification *)notification { [self appleViewportChanged]; }
+- (void)windowDidChangeOcclusionState:(NSNotification *)notification { [self appleViewportChanged]; }
+- (void)windowDidMiniaturize:(NSNotification *)notification { [self stopAppleChecks]; }
+- (void)windowDidDeminiaturize:(NSNotification *)notification { [self appleViewportChanged]; }
+
+- (void)applyAppleUpdates:(NSDictionary<NSNumber *,NSDictionary *> *)records {
+    NSMutableIndexSet *changes=[NSMutableIndexSet indexSet];
+    BOOL galleryChanged=NO;
+    for (NSNumber *number in records) {
+        NSUInteger i=number.unsignedIntegerValue;
+        MWRow *item=_results[i];
+        MWRow *updated=sharedRow(records[number],_pager.section,_dates,_owner.store);
+        if (!updated || [item isEqual:updated]) continue;
+        _results[i]=updated;
+        [changes addIndex:[self tableRow:i]];
+        if ([_photoPreview.message isEqual:item]) {
+            // A delivered movie is now eligible for native Quick Look on
+            // the next Space press. Never start playback on arrival.
+            if ([updated[@"kind"] isEqual:@"video"]) [self hidePreview];
+            else [_photoPreview replaceMessage:updated];
+        }
+        if (_previewRows.count && updated[@"path"]) galleryChanged=YES;
+    }
+    if (!changes.count) return;
+    BOOL moving=_movingPreview;
+    _movingPreview=YES;
+    [_list reloadDataForRowIndexes:changes columnIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0,_columns)]];
+    if (galleryChanged) {
+        // Newly available originals can sort before the open Quick Look item.
+        NSNumber *current=_previewRows[_previewIndex];
+        [_previewRows removeAllObjects];
+        [self addPreviewRowsFrom:0];
+        _previewIndex=[_previewRows indexOfObject:current];
+        [self reloadPreview];
+    }
+    _movingPreview=moving;
+    [self updateActions];
+}
+
+- (void)checkVisibleAppleItems {
+    if (_busy || _appleCheck || ![self canCheckAppleItems]) return;
+    // Delivery is a hint to reread that exact visible part once. It never
+    // supplies a file path or starts a new round of download requests.
+    NSDictionary *arrivals=_applePublished ? _appleArrivals : nil;
+    if (arrivals) _appleArrivals=nil;
+    NSRange visible=[_list rowsInRect:_list.visibleRect];
+    NSMutableArray<MWRow *> *items=[NSMutableArray array];
+    NSMutableArray<NSNumber *> *indexes=[NSMutableArray array];
+    NSUInteger end=MIN(_rows.count,NSMaxRange(visible)*_columns);
+    for (NSUInteger i=visible.location*_columns;i<end;i++) {
+        MWRow *item=_rows[i];
+        if (![item[@"apple"] boolValue] || !item[@"appleRefresh"] || !item[@"appleGUID"]) continue;
+        if (arrivals) {
+            if (arrivals[@(i)]!=item) continue;
+            if (items.count==4) {
+                if (!_appleArrivals) _appleArrivals=[NSMutableDictionary dictionary];
+                _appleArrivals[@(i)]=item;
+                continue;
+            }
+        }
+        [items addObject:item];
+        [indexes addObject:@(i)];
+    }
+    if (!arrivals) {
+        _applePublished=items.count>0;
+        [self visibleAppleItemsSettled:items.copy];
+    }
+    if (!items.count) return;
+
+    // Rotate through at most four exact cursors at a time. The serial queue
+    // gives paging priority and the timer backs off on an unchanged viewport.
+    NSUInteger start=arrivals ? 0 : _appleOffset%items.count, count=MIN(items.count,4);
+    if (!arrivals) _appleOffset=start+count;
+    NSString *section=sharedKeys()[_pager.section];
+    MWAppleHistory *history=_apple;
+    NSBlockOperation *check=_appleCheck=[NSBlockOperation new];
+    check.queuePriority=NSOperationQueuePriorityLow;
+    __weak NSBlockOperation *weakCheck=check;
+    __weak typeof(self) weak=self;
+    [check addExecutionBlock:^{ @autoreleasepool {
+        NSBlockOperation *work=weakCheck;
+        NSMutableDictionary *changes=[NSMutableDictionary dictionary];
+        for (NSUInteger n=0;n<count;n++) {
+            if (work.cancelled) return;
+            NSUInteger j=(start+n)%items.count;
+            MWRow *item=items[j];
+            NSDictionary *request=@{@"chat":item[@"chat"],@"section":section,@"limit":@1,
+                                    @"older":@NO,@"cursor":item[@"appleRefresh"]};
+            MWRow *record=[[history sharedPage:request][@"items"] firstObject];
+            if (![record[@"apple"] boolValue] || ![record[@"chat"] isEqual:item[@"chat"]] ||
+                ![record[@"id"] isEqual:item[@"id"]] || ![record[@"timestamp"] isEqual:item[@"timestamp"]] ||
+                ![record[@"appleGUID"] isEqual:item[@"appleGUID"]] ||
+                (record[@"appleRefresh"] && ![record[@"appleRefresh"] isEqual:item[@"appleRefresh"]])) continue;
+            if (!record[@"content"][@"media"] || [record[@"content"] isEqual:item[@"content"]] ||
+                !MWAppleAttachmentIsCurrent(record[@"content"])) continue;
+            changes[indexes[j]]=record;
+        }
+        dispatch_async(dispatch_get_main_queue(),^{
+            MWSharedSheet *sheet=weak;
+            if (!sheet || sheet->_appleCheck!=work) return;
+            sheet->_appleCheck=nil;
+            if (sheet.apple!=history || sheet->_busy || ![sheet canCheckAppleItems]) return;
+            // A prepend or reset can move an item while the reader is busy.
+            for (NSUInteger n=0;n<count;n++) {
+                NSUInteger j=(start+n)%items.count, i=indexes[j].unsignedIntegerValue;
+                if (i>=sheet->_results.count || sheet->_results[i]!=items[j]) return;
+            }
+            [sheet applyAppleUpdates:changes];
+            if (!arrivals) {
+                if (changes.count) sheet->_appleRounds=0;
+                [sheet scheduleAppleCheck:++sheet->_appleRounds<=20 ? 3 : 15];
+            } else if (!sheet->_appleTimer) {
+                // A scheduled passive check fired during the one-shot read.
+                [sheet scheduleAppleCheck:sheet->_appleRounds<=20 ? 3 : 15];
+            }
+            if (sheet->_appleArrivals.count) [sheet checkVisibleAppleItems];
+        });
+    }}];
+    [_queue addOperation:check];
+}
+- (void)showInMessages:(id)sender {
+    NSInteger index=[self targetItem:sender];
+    if (index<0 || index>=(NSInteger)_rows.count || !_owner || !_apple || _failed || !self.visible || !_rows[index][@"apple"]) return;
+    MWOpenMessages(_rows[index]);
+    [self appleViewportChanged];
+}
 - (void)saveItem:(id)sender {
     NSInteger index=[self targetItem:sender];
     if (index<0 || self.attachedSheet || _failed) return;
     MWRow *item=_rows[index];
+    if (sharedPreviewOnly(item)) return;
     NSSavePanel *panel=[NSSavePanel savePanel];
     panel.nameFieldStringValue=MWSharedExportName(item);
     panel.canCreateDirectories=YES;

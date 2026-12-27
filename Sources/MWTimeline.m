@@ -62,7 +62,7 @@ NSArray *MWExpandTimeline(NSArray *ordered) {
         // Expand *after* the time boundary. A ten-photo message still takes
         // one slot in the source cursor and owns one service label and reaction.
         NSMutableDictionary *common=row.mutableCopy;
-        [common removeObjectsForKeys:@[@"appleParts",@"appleUnavailable",@"appleCopyText",@"content"]];
+        [common removeObjectsForKeys:@[@"appleParts",@"appleUnavailable",@"appleCopyText",@"appleFetch",@"content"]];
         for (NSUInteger i=0;i<parts.count;i++) {
             NSMutableDictionary *bubble=common.mutableCopy;
             [bubble addEntriesFromDictionary:parts[i]];

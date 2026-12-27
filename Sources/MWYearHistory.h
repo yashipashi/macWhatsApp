@@ -17,6 +17,8 @@
 - (void)refreshLatest:(NSArray *)live;
 - (void)invalidateLatest;
 - (void)refreshVisibleAttachments:(NSArray<NSDictionary *> *)visible;
+- (void)checkBackupSource:(NSString *)source message:(NSString *)mid completion:(void (^)(NSDictionary *))completion;
+- (void)replaceBackupPlaceholder:(NSDictionary *)message;
 - (void)jumpToMessage:(NSString *)message source:(NSString *)source time:(long long)time;
 @property (nonatomic, readonly) MWAppleHistory *apple;
 @property (nonatomic, readonly) long long first, last;

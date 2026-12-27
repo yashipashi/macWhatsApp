@@ -100,13 +100,16 @@ static NSDictionary *SearchHit(NSDictionary *message, NSString *snippet, BOOL in
 @property NSArray<NSString *> *chats;
 @property MWAppleHistory *apple;
 @property (copy) MWConversationArchive archive;
+@property (copy) MWConversationRoster roster;
+@property (copy) MWConversationApple appleForChat;
 - (void)search:(NSArray *)fixture;
 @end
 
 @implementation MWSearchRun {
     NSNumber *_session;
     NSMutableArray *_batch, *_documents;
-    NSUInteger _checked, _scannedDocuments, _unavailable;
+    NSUInteger _checked, _scannedDocuments, _unavailable, _chatsDone;
+    NSDictionary<NSString *,NSDictionary *> *_descriptors;
     BOOL _deliveredHits;
     NSTimeInterval _lastDelivery;
     dispatch_semaphore_t _deliverySlots;
@@ -125,7 +128,7 @@ static NSDictionary *SearchHit(NSDictionary *message, NSString *snippet, BOOL in
     NSArray *hits=failed ? @[] : _batch.copy;
     if (hits.count) _deliveredHits=YES;
     [_batch removeAllObjects];
-    NSDictionary *progress=@{@"checked":@(_checked),@"documents":@(_documents.count),
+    NSDictionary *progress=@{@"checked":@(_checked),@"documents":@(_documents.count),@"chats":@(_chatsDone),@"totalChats":@(_descriptors.count),
         @"scannedDocuments":@(_scannedDocuments),@"unavailable":@(_unavailable),@"done":@(done),@"failed":@(failed)};
     dispatch_async(dispatch_get_main_queue(),^{
         if (!self.cancelled && self.update) self.update(hits,progress);
@@ -167,13 +170,28 @@ static NSDictionary *SearchHit(NSDictionary *message, NSString *snippet, BOOL in
     return YES;
 }
 
+- (void)addMatch:(NSDictionary *)message snippet:(NSString *)snippet inside:(BOOL)inside {
+    NSDictionary *hit=SearchHit(message,snippet,inside);
+    if (_descriptors) {
+        // Each Apple row belongs to the chat that approved its handle. A
+        // WhatsApp hit instead opens the primary chat at its original number.
+        NSString *jid=hit[@"chat"];
+        NSString *primary=[hit[@"apple"] boolValue] ? jid : _descriptors[jid][@"primary"];
+        NSMutableDictionary *named=hit.mutableCopy;
+        named[@"primary"]=primary;
+        named[@"name"]=_descriptors[primary][@"name"] ?: primary;
+        hit=named.copy;
+    }
+    [_batch addObject:hit];
+}
+
 - (void)checkBubble:(NSDictionary *)message {
     NSDictionary *content=message[@"content"];
     if (![content isKindOfClass:NSDictionary.class] || [message[@"view_once"] boolValue] ||
         [content[@"view_once"] boolValue] || [content[@"kind"] isEqual:@"revoked"] || [message[@"deleted"] boolValue]) return;
     _checked++;
     NSString *snippet=MetadataMatch(message,_query);
-    if (snippet) [_batch addObject:SearchHit(message,snippet,NO)];
+    if (snippet) [self addMatch:message snippet:snippet inside:NO];
     if ([content[@"kind"] isEqual:@"document"] && !snippet) {
         // Retain only descriptors required to extract this document and jump
         // back to this exact bubble, never its poster, quote, or reactions.
@@ -194,21 +212,21 @@ static NSDictionary *SearchHit(NSDictionary *message, NSString *snippet, BOOL in
     } else [self checkBubble:m];
 }
 
-- (BOOL)scanHistory {
-    if (!_archive || !_account.length || !_chats.firstObject.length) return NO;
-    _session=_archive(@{@"op":@"begin",@"account":_account})[@"session"];
-    if (![_session isKindOfClass:NSNumber.class]) return NO;
+- (BOOL)scanChats:(NSArray<NSString *> *)chats {
     NSMutableArray<MWSearchSource *> *sources=[NSMutableArray array];
-    for (NSString *jid in _chats) {
+    for (NSString *jid in chats) {
         MWSearchSource *source=[MWSearchSource new];
         source.chat=jid;
         [sources addObject:source];
     }
-    if (_apple) {
-        MWSearchSource *source=[MWSearchSource new];
-        source.chat=_chats.firstObject;
-        source.apple=_apple;
-        [sources addObject:source];
+    for (NSString *jid in chats) {
+        MWAppleHistory *apple=_appleForChat ? _appleForChat(jid) : ([jid isEqual:_chats.firstObject] ? _apple : nil);
+        if (apple) {
+            MWSearchSource *messages=[MWSearchSource new];
+            messages.chat=jid;
+            messages.apple=apple;
+            [sources addObject:messages];
+        }
     }
     while (!self.cancelled) @autoreleasepool {
         MWSearchSource *winner=nil;
@@ -229,6 +247,48 @@ static NSDictionary *SearchHit(NSDictionary *message, NSString *snippet, BOOL in
     return NO;
 }
 
+- (BOOL)resolveRoster {
+    NSArray *rows=_roster(^BOOL{ return self.cancelled; });
+    if (!rows || self.cancelled) return NO;
+    NSMutableDictionary *descriptors=[NSMutableDictionary dictionary];
+    NSMutableArray *chats=[NSMutableArray array];
+    for (NSDictionary *row in rows) {
+        NSString *jid=StringValue(row[@"chat"]);
+        if (!jid.length || ![StringValue(row[@"primary"]) length] || descriptors[jid]) return NO;
+        descriptors[jid]=row;
+        [chats addObject:jid];
+    }
+    for (NSDictionary *row in rows) if (!descriptors[row[@"primary"]]) return NO;
+    _chats=chats.copy;
+    _descriptors=descriptors.copy;
+    return YES;
+}
+
+- (BOOL)scanHistory {
+    if (!_archive || !_account.length) return NO;
+    _session=_archive(@{@"op":@"begin",@"account":_account})[@"session"];
+    if (![_session isKindOfClass:NSNumber.class]) return NO;
+    if (!_roster) return _chats.firstObject.length && [self scanChats:_chats];
+    // Merge the sources of one conversation at a time. Loading one page
+    // from every account-wide source up front could hold the whole archive.
+    NSMutableDictionary<NSString *, NSMutableArray *> *groups=[NSMutableDictionary dictionary];
+    for (NSString *jid in _chats) {
+        NSString *primary=_descriptors[jid][@"primary"];
+        if (!groups[primary]) groups[primary]=[NSMutableArray array];
+        [groups[primary] addObject:jid];
+    }
+    for (NSString *jid in _chats) @autoreleasepool {
+        NSString *primary=_descriptors[jid][@"primary"];
+        NSArray *group=groups[primary];
+        if (!group) continue;
+        if (self.cancelled || ![self scanChats:group]) return NO;
+        _chatsDone+=group.count;
+        [groups removeObjectForKey:primary];
+        [self deliverDone:NO failed:NO];
+    }
+    return YES;
+}
+
 - (void)search:(NSArray *)fixture {
     if (self.cancelled) return;
     _batch=[NSMutableArray array];
@@ -236,6 +296,7 @@ static NSDictionary *SearchHit(NSDictionary *message, NSString *snippet, BOOL in
     _deliverySlots=dispatch_semaphore_create(2);
     _lastDelivery=NSProcessInfo.processInfo.systemUptime;
     if (!_query.length) { [self deliverDone:YES failed:NO]; return; }
+    if (_roster && ![self resolveRoster]) { [self deliverDone:YES failed:YES]; return; }
     if (fixture) {
         for (NSDictionary *m in fixture.reverseObjectEnumerator) @autoreleasepool {
             if (self.cancelled) return;
@@ -256,7 +317,7 @@ static NSDictionary *SearchHit(NSDictionary *message, NSString *snippet, BOOL in
         NSString *snippet=MWDocumentMatch(m,_query,^BOOL{ return self.cancelled; },&unavailable);
         _scannedDocuments++;
         if (unavailable) _unavailable++;
-        if (snippet.length) [_batch addObject:SearchHit(m,snippet,YES)];
+        if (snippet.length) [self addMatch:m snippet:snippet inside:YES];
     }
     [self deliverDone:YES failed:NO];
 }
@@ -264,6 +325,8 @@ static NSDictionary *SearchHit(NSDictionary *message, NSString *snippet, BOOL in
 
 @implementation MWConversationSearch {
     MWConversationArchive _archive;
+    MWConversationRoster _roster;
+    MWConversationApple _appleForChat;
     __weak MWSearchRun *_run; // The worker and pending deliveries own the run.
 }
 - (instancetype)initWithChat:(NSString *)chat account:(NSString *)account linkedChats:(NSArray<NSString *> *)others
@@ -279,6 +342,15 @@ static NSDictionary *SearchHit(NSDictionary *message, NSString *snippet, BOOL in
     }
     return self;
 }
+- (instancetype)initWithAccount:(NSString *)account roster:(MWConversationRoster)roster
+                   appleForChat:(MWConversationApple)appleForChat archive:(MWConversationArchive)archive {
+    if ((self=[self initWithChat:@"" account:account linkedChats:@[] apple:nil archive:archive])) {
+        _roster=[roster copy];
+        _appleForChat=[appleForChat copy];
+    }
+    return self;
+}
+- (BOOL)allChats { return _roster!=nil; }
 - (void)cancel {
     _run.cancelled=YES;
     _run.update=nil;
@@ -295,6 +367,8 @@ static NSDictionary *SearchHit(NSDictionary *message, NSString *snippet, BOOL in
     run.chats=[@[_chat] arrayByAddingObjectsFromArray:_linkedChats];
     run.account=_account;
     run.apple=_apple;
+    run.roster=_roster;
+    run.appleForChat=_appleForChat;
     run.archive=_archive;
     run.query=SingleLine(query);
     run.update=update;

@@ -98,6 +98,73 @@
     if (_yearHistory.apple && _yearHistory.rows.count && [self currentYearHistory:_yearHistory])
         [_yearHistory refreshVisibleAttachments:_transcript.visibleMessages];
 }
+
+// Missing backup items are text placeholders. Re-read the verified archive
+// row after a download instead of attaching a path to that text bubble.
+- (void)refreshBackupMedia:(MWRow *)event {
+    NSString *source=event[@"chat"], *mid=event[@"message"];
+    if (!source.length || !mid.length || !_yearHistory) return;
+    MWRow *row=[source isEqual:_store.selection] ? [_store message:mid] : nil;
+    if (![row[@"backupMissing"] boolValue] && [_yearHistory.linkedChats containsObject:source]) {
+        for (MWRow *other in _yearHistory.rows) {
+            if ([other[@"linkedChat"] isEqual:source] && [other[@"originalID"] isEqual:mid]) {
+                row=other;
+                break;
+            }
+        }
+    }
+    if ([row[@"backupMissing"] boolValue]) [self checkBackupMessage:row afterDownload:YES];
+}
+
+- (void)checkBackupMessage:(MWRow *)message afterDownload:(BOOL)downloaded {
+    MWYearHistory *history=_yearHistory;
+    NSString *source=message[@"chat"];
+    NSString *mid=message[@"linkedChat"] ? message[@"originalID"] : message[@"id"];
+    if (!history || ![self currentYearHistory:history] || ![message[@"backupMissing"] boolValue] ||
+        [message[@"apple"] boolValue] || !mid.length || !source.length) return;
+    MWAccount *account=_active;
+    BOOL (^current)(void)=^BOOL{
+        if (account!=self->_active || ![self currentYearHistory:history] || ![self->_store visible:source] ||
+            [self->_store.chats[source][@"locked"] boolValue]) return NO;
+        MWRow *row=nil;
+        if ([source isEqual:self->_store.selection]) row=[self->_store message:mid];
+        else if ([history.linkedChats containsObject:source]) {
+            for (MWRow *other in history.rows)
+                if ([other[@"linkedChat"] isEqual:source] && [other[@"originalID"] isEqual:mid]) { row=other; break; }
+        }
+        return [row[@"backupMissing"] boolValue] && [row[@"timestamp"] isEqual:message[@"timestamp"]] &&
+               [row[@"id"] isEqual:message[@"id"]];
+    };
+    if (!current()) return;
+    [history checkBackupSource:source message:mid completion:^(NSDictionary *result) {
+        if (!current()) return;
+        MWRow *item=result[@"item"];
+        if ([result[@"available"] boolValue] && [item[@"chat"] isEqual:source] && [item[@"id"] isEqual:mid] &&
+            [item[@"timestamp"] isEqual:message[@"timestamp"]] && [item[@"content"][@"media"][@"path"] isAbsolutePath]) {
+            if ([source isEqual:self->_store.selection]) [self->_store apply:@{@"type":@"MessageUpdated",@"item":item}];
+            [history replaceBackupPlaceholder:item];
+            [self render];
+            return;
+        }
+        if (downloaded) return;
+        if (!result[@"retry"] || result[@"error"]) {
+            [self toast:MWL(@"Couldn’t check this attachment. Reopen the chat and try again.")];
+        } else if (![result[@"retry"] boolValue]) {
+            [self toast:MWL(@"No WhatsApp download details. Import a backup that includes this file.")];
+        } else if (!self->_window.attachedSheet) {
+            NSAlert *alert=[NSAlert new];
+            alert.messageText=MWL(@"Try to download this attachment?");
+            alert.informativeText=MWL(@"This Mac has the WhatsApp download details for this file. WhatsApp may ask your linked phone for a copy. The file may no longer be available.");
+            [alert addButtonWithTitle:MWL(@"Try Download")];
+            [alert addButtonWithTitle:MWL(@"Cancel")];
+            [alert beginSheetModalForWindow:self->_window completionHandler:^(NSModalResponse answer) {
+                if (answer!=NSAlertFirstButtonReturn || !current()) return;
+                [account send:@{@"type":@"Download",@"manual":@YES,@"chat":source,@"message":mid}];
+                [self toast:MWL(@"Requesting this attachment from WhatsApp…")];
+            }];
+        }
+    }];
+}
 - (void)selectHistoryTime:(long long)timestamp {
     if (![self currentYearHistory:_yearHistory]) return;
     if (timestamp==0) {
