@@ -3,7 +3,7 @@ export PATH := $(HOME)/.cargo/bin:/opt/homebrew/bin:/opt/homebrew/opt/rustup/bin
 export MACOSX_DEPLOYMENT_TARGET := 14.0
 CC := xcrun clang
 FLAGS := -O2 -fobjc-arc -fblocks -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -ISources -IBridge -Ibuild/whisper/whisper.cpp-1.9.2/include -Ibuild/whisper/whisper.cpp-1.9.2/ggml/include
-LINK := -framework NaturalLanguage -framework CoreSpotlight -framework PDFKit -lz -lsqlite3 -framework Contacts -framework Security -framework Cocoa -framework LocalAuthentication -framework UserNotifications -framework AVKit -framework AVFoundation -framework QuartzCore -framework ImageIO -framework CoreMedia -framework CoreImage -framework CoreGraphics -framework UniformTypeIdentifiers -framework AudioToolbox -framework Quartz -framework QuickLookThumbnailing
+LINK := -framework WebKit -framework NaturalLanguage -framework CoreSpotlight -framework PDFKit -lz -lsqlite3 -framework Contacts -framework Security -framework Cocoa -framework LocalAuthentication -framework UserNotifications -framework AVKit -framework AVFoundation -framework QuartzCore -framework ImageIO -framework CoreMedia -framework CoreImage -framework CoreGraphics -framework UniformTypeIdentifiers -framework AudioToolbox -framework Quartz -framework QuickLookThumbnailing
 # The hardened client only loads system libraries, even without an Apple Team ID.
 ENGINE_LIB := build/zapfast-main/target/release/libzapfast.a
 ENGINE_LINK := $(ENGINE_LIB) -Wl,-dead_strip -Wl,-exported_symbol,_mw_* -Wl,-u,_mw_animated_read -Wl,-u,_mw_animated_free -Wl,-u,_mw_copy_line -Wl,-u,_mw_decode_voice -Wl,-u,_mw_decode_voice_bytes -Wl,-u,_mw_free_voice -framework SystemConfiguration -framework OpenGL -framework ApplicationServices -framework CoreVideo -framework Carbon -framework CoreLocation -framework Metal -framework CoreText -framework ServiceManagement -framework CoreAudio -framework ColorSync -framework CoreServices -lc++ -liconv
@@ -46,8 +46,8 @@ check-live: stage
 	bash Bridge/cargo.sh test --locked --lib -- mac_archive::tests mac_history::tests mac_phone::tests mac_bridge::tests mac_copy::tests mac_desktop::tests animation::mac_animated::tests app_lock::tests sticker_pace::tests
 	$(MAKE) app
 	$(MAKE) verify-live
-LIVE_DIR := $(if $(filter 1,$(MW_STAGE_UPDATE)),build/Update-0.1.3-37,build)
-verify-preview: LIVE_DIR := build/Preview-0.1.3-37
+LIVE_DIR := $(if $(filter 1,$(MW_STAGE_UPDATE)),build/Update-0.1.3-40,build)
+verify-preview: LIVE_DIR := build/Preview-0.1.3-40
 verify-live verify-preview:
 	bash Bridge/signing.sh $(if $(filter verify-preview,$@),verify-preview,verify) $(LIVE_DIR)/macWhatsApp.app
 	$(MAKE) test-runtime LIVE_DIR="$(LIVE_DIR)"
@@ -57,13 +57,13 @@ verify-live verify-preview:
 	fi
 .PHONY: test-runtime
 test-runtime: speech-bridge-test whisper-test
-	$(CC) $(FLAGS) Sources/MWLocalization.m Sources/MWFormatting.m Sources/MWCopy.m Sources/MWTranscript.m Sources/MWThumbnails.m $(APPLE_MEDIA) Sources/MWAnimated.m Sources/MWViews.m Sources/MWStore.m Tests/LiveABI.m $(ENGINE_LINK) $(LINK) -o $(LIVE_DIR)/live-abi
+	$(CC) $(FLAGS) Sources/MWLocalization.m Sources/MWFormatting.m Sources/MWCopy.m Sources/MWTranscript.m Sources/MWReelPlayer.m Sources/MWThumbnails.m $(APPLE_MEDIA) Sources/MWAnimated.m Sources/MWViews.m Sources/MWStore.m Tests/LiveABI.m $(ENGINE_LINK) $(LINK) -o $(LIVE_DIR)/live-abi
 	./$(LIVE_DIR)/live-abi
 	$(CC) $(FLAGS) Sources/MWLocalization.m -DMW_TEST_LIVE_ANIMATED=1 Tests/AnimatedTests.m $(ENGINE_LINK) $(LINK) -o $(LIVE_DIR)/animated-tests
 	./$(LIVE_DIR)/animated-tests
 benchmark:
 	cd Benchmarks && ./run.sh
-test: demo voice-test phone-test signing-test messages-test reader-test session-test year-test search-test
+test: demo transcript-test reel-test voice-test phone-test signing-test messages-test reader-test session-test year-test search-test
 	$(CC) $(FLAGS) -DMW_DEMO=0 -fsyntax-only $(SRC)
 	$(CC) $(FLAGS) Sources/MWLocalization.m Sources/MWStore.m Sources/MWEngine.m Tests/StoreTests.m -DMW_DEMO=1 $(LINK) -o build/store-tests
 	./build/store-tests
@@ -73,8 +73,6 @@ test: demo voice-test phone-test signing-test messages-test reader-test session-
 	./build/menu-tests
 	$(CC) $(FLAGS) Sources/MWLocalization.m Sources/MWActivity.m Tests/ActivityTests.m $(LINK) -o build/activity-tests
 	./build/activity-tests
-	$(CC) $(FLAGS) Sources/MWLocalization.m Sources/MWTranscript.m Sources/MWThumbnails.m $(APPLE_MEDIA) Sources/MWAnimated.m Sources/MWFormatting.m Sources/MWCopy.m Tests/TranscriptTests.m $(LINK) -o build/transcript-tests
-	./build/transcript-tests
 	$(CC) $(FLAGS) Sources/MWLocalization.m Sources/MWFormatting.m Sources/MWCopy.m Tests/CopyTests.m $(LINK) -o build/copy-tests
 	./build/copy-tests
 	$(CC) $(FLAGS) Sources/MWLocalization.m -DMW_DEMO=1 Sources/MWViews.m Sources/MWFormatting.m Sources/MWStore.m Tests/ComposerTests.m $(LINK) -o build/composer-tests
@@ -122,7 +120,7 @@ messages-test:
 	./build/email-suggestions-tests
 	$(CC) $(FLAGS) Sources/MWLocalization.m Sources/MWAddressPicker.m Tests/AddressPickerTests.m -framework AppKit -framework Foundation -o build/address-picker-tests
 	./build/address-picker-tests
-	$(CC) $(FLAGS) -DMW_DEMO=1 Sources/MWLocalization.m Sources/MWStore.m Sources/MWEngine.m Sources/MWViews.m Sources/MWFormatting.m Sources/MWShared.m Sources/MWSharedExport.m Sources/MWAppleReader.m Sources/MWTranscript.m Sources/MWCopy.m Sources/MWAnimated.m Sources/MWThumbnails.m $(APPLE_MEDIA) Tests/SharedPagingTests.m $(LINK) -o build/shared-paging-tests
+	$(CC) $(FLAGS) -DMW_DEMO=1 Sources/MWLocalization.m Sources/MWStore.m Sources/MWEngine.m Sources/MWViews.m Sources/MWFormatting.m Sources/MWShared.m Sources/MWSharedExport.m Sources/MWAppleReader.m Sources/MWTranscript.m Sources/MWReelPlayer.m Sources/MWCopy.m Sources/MWAnimated.m Sources/MWThumbnails.m $(APPLE_MEDIA) Tests/SharedPagingTests.m $(LINK) -o build/shared-paging-tests
 	./build/shared-paging-tests
 	$(CC) $(FLAGS) Sources/MWSharedExport.m Sources/MWAppleAttachment.m Tests/SharedExportTests.m $(LINK) -o build/shared-export-tests
 	./build/shared-export-tests
@@ -136,9 +134,9 @@ messages-test:
 	./build/apple-download-tests
 	$(CC) $(FLAGS) $(APPLE_MEDIA) Tests/AppleLocationTests.m $(LINK) -o build/apple-location-tests
 	./build/apple-location-tests
-	$(CC) $(FLAGS) Sources/MWLocalization.m Sources/MWTranscript.m Sources/MWThumbnails.m $(APPLE_MEDIA) Sources/MWAnimated.m Sources/MWFormatting.m Sources/MWCopy.m Tests/AppleMediaViewTests.m $(LINK) -o build/apple-media-view-tests
+	$(CC) $(FLAGS) Sources/MWLocalization.m Sources/MWTranscript.m Sources/MWReelPlayer.m Sources/MWThumbnails.m $(APPLE_MEDIA) Sources/MWAnimated.m Sources/MWFormatting.m Sources/MWCopy.m Tests/AppleMediaViewTests.m $(LINK) -o build/apple-media-view-tests
 	./build/apple-media-view-tests
-	$(CC) $(FLAGS) Sources/MWLocalization.m Sources/MWTranscript.m Sources/MWThumbnails.m $(APPLE_MEDIA) Sources/MWAnimated.m Sources/MWFormatting.m Sources/MWCopy.m Sources/MWTimeline.m Tests/TimelineTests.m $(LINK) -o build/timeline-tests
+	$(CC) $(FLAGS) Sources/MWLocalization.m Sources/MWTranscript.m Sources/MWReelPlayer.m Sources/MWThumbnails.m $(APPLE_MEDIA) Sources/MWAnimated.m Sources/MWFormatting.m Sources/MWCopy.m Sources/MWTimeline.m Tests/TimelineTests.m $(LINK) -o build/timeline-tests
 	./build/timeline-tests
 reader-test:
 	@mkdir -p build
@@ -154,7 +152,7 @@ session-test:
 .PHONY: year-test
 year-test:
 	@mkdir -p build
-	$(CC) $(FLAGS) -DMW_DEMO=1 Sources/MWLocalization.m Sources/MWStore.m Sources/MWEngine.m Sources/MWTimeline.m Sources/MWYearHistory.m Sources/MWHistoryNavigation.m Sources/MWLinkedChats.m Sources/MWAppleContacts.m Sources/MWAddressPicker.m Sources/MWTranscript.m Sources/MWThumbnails.m $(APPLE_MEDIA) Sources/MWAnimated.m Sources/MWFormatting.m Sources/MWCopy.m Tests/YearHistoryTests.m $(LINK) -o build/year-tests
+	$(CC) $(FLAGS) -DMW_DEMO=1 Sources/MWLocalization.m Sources/MWStore.m Sources/MWEngine.m Sources/MWTimeline.m Sources/MWYearHistory.m Sources/MWHistoryNavigation.m Sources/MWLinkedChats.m Sources/MWAppleContacts.m Sources/MWAddressPicker.m Sources/MWTranscript.m Sources/MWReelPlayer.m Sources/MWThumbnails.m $(APPLE_MEDIA) Sources/MWAnimated.m Sources/MWFormatting.m Sources/MWCopy.m Tests/YearHistoryTests.m $(LINK) -o build/year-tests
 	./build/year-tests
 
 .PHONY: search-test
@@ -206,3 +204,16 @@ whisper-test: build/whisper/libMWWhisper.a whisper-model
 	$(CC) $(FLAGS) Tests/WhisperTests.m Sources/MWWhisper.m $(WHISPER_LINK) -lc++ -framework Foundation -o build/whisper-tests
 	python3 -c 'import array, wave; wav=wave.open("build/whisper/whisper.cpp-1.9.2/samples/jfk.wav"); assert (wav.getnchannels(),wav.getsampwidth(),wav.getframerate())==(1,2,16000); pcm=array.array("h",wav.readframes(wav.getnframes())); array.array("f",(n/32768 for n in pcm)).tofile(open("build/whisper/jfk.f32","wb"))'
 	./build/whisper-tests build/whisper/ggml-small.bin build/whisper/jfk.f32
+
+
+.PHONY: reel-test
+reel-test:
+	@mkdir -p build
+	$(CC) $(FLAGS) Sources/MWLocalization.m Sources/MWReelPlayer.m Tests/ReelPlayerTests.m -framework Cocoa -framework WebKit -o build/reel-player-tests
+	./build/reel-player-tests
+
+.PHONY: transcript-test
+transcript-test:
+	@mkdir -p build
+	$(CC) $(FLAGS) Sources/MWLocalization.m Sources/MWTranscript.m Sources/MWReelPlayer.m Sources/MWThumbnails.m $(APPLE_MEDIA) Sources/MWAnimated.m Sources/MWFormatting.m Sources/MWCopy.m Tests/TranscriptTests.m $(LINK) -o build/transcript-tests
+	./build/transcript-tests

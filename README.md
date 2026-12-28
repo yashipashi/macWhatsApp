@@ -2,7 +2,7 @@
 
 An Objective-C and AppKit desktop client using the Rust worker from [ZapFast 0.23.0-beta.1](https://github.com/crmne/zapfast/tree/5898fb895b849b1c32a4c70f392da42453eb0e40). The two app targets have different bundle IDs. The demo works with synthetic messages. The live client is packaged separately and requires a WhatsApp link.
 
-**0.1.3 build 37 for Apple silicon, macOS 14 or later.** macWhatsApp automatically links a contact’s previous WhatsApp numbers and Messages addresses. Review both in one place, jump across years of local history and browse shared media, files and links without a fixed item limit. Quick Look opens in a separate macOS panel. See [Feature coverage and open work](Docs/Parity.md).
+**0.1.3 build 40 for Apple silicon, macOS 14 or later.** macWhatsApp automatically links a contact’s previous WhatsApp numbers and Messages addresses. Review both in one place, jump across years of local history and browse shared media, files and links without a fixed item limit. Quick Look opens in a separate macOS panel. See [Feature coverage and open work](Docs/Parity.md).
 
 ## Install the binary preview
 
@@ -53,6 +53,8 @@ macWhatsApp never requests Apple attachments from WhatsApp or copies them to its
 
 ## When someone changes WhatsApp numbers
 
+If **Link Histories…** asks for Contacts access, the picker opens after you answer. If you decline, you can still select histories manually.
+
 Open the chat for the **current number**. The app automatically includes chats whose verified numbers belong to the same unambiguous Contacts card, including recognized local and international spellings. If one number is missing from the card, a unique full name saved in WhatsApp can identify the card when the other number is confirmed on it. Shared numbers and profile names alone require review in **Chats → Link Histories…**. Check the numbers carefully because an old number may now belong to someone else.
 
 The conversation, year dial and shared browser include the selected WhatsApp histories from this account. The timeline identifies the previous number when the source changes. Replies and new messages always use the chat you opened. Older linked messages are read-only here. You can still open the original chats separately in the sidebar. The view leaves the underlying archives, independent search results, exports and contact cards unchanged.
@@ -68,6 +70,12 @@ To separate a chat, uncheck it in **Link Histories** and save. This choice appli
 Choose **Edit → Find in All Chats** (⌥⌘F) or switch from **This Chat** to **All Chats** in the search results. This searches the active account’s accessible conversations, including archived chats, muted groups, former WhatsApp numbers and linked one-to-one Messages histories. Each result identifies its chat. Locked chats, view-once items and unrelated Messages threads stay out of the search. Spotlight can stay off.
 
 The document reader supports selectable text in PDFs, plain text, RTF, DOCX, XLSX, PPTX and OpenDocument files. It skips unavailable, protected or unsupported documents, files larger than 64 MiB and oversized XML data. It does not perform OCR or request downloads. The search runs locally and does not save extracted text in a separate database.
+
+## Link previews and Instagram Reels
+
+Link cards display thumbnails included with WhatsApp messages. An Instagram Reel also gets a **Play in chat** card when the message contains only the link. Viewing the chat makes no request to Instagram. Selecting the card loads Instagram’s embedded player without the link’s tracking parameters. You may need to press Play in the player. Use **Open in Instagram** if the Reel requires sign-in or cannot play inline.
+
+Close the player, scroll it out of view or switch chats to stop playback. The original link above the card still opens in your browser.
 
 ## Voice playback and transcription
 
@@ -191,7 +199,7 @@ The live build produces **build/macWhatsApp.app**. Quit the demo if it is open, 
 
 The demo and the explicit live preview are ad hoc signed for development. Normal builds use the local signing configuration below. If macOS prevents a downloaded app from opening, use the source build instructions below. No security settings need to be changed.
 
-For a live test build on a Mac without the USB dependencies, run `make portable-test-app` after setting up the build tools. The app in `build/PortableTest-0.1.3-37/` uses only system libraries, imports Finder backups, and uses the preview's in-process Keychain path. It shares the normal account directory. Quit other copies first. The test build omits direct USB scanning and the separate archive reader. It may prompt for Keychain access when updated.
+For a live test build on a Mac without the USB dependencies, run `make portable-test-app` after setting up the build tools. The app in `build/PortableTest-0.1.3-40/` uses only system libraries, imports Finder backups, and uses the preview's in-process Keychain path. It shares the normal account directory. Quit other copies first. The test build omits direct USB scanning and the separate archive reader. It may prompt for Keychain access when updated.
 
 The test build and locally signed builds are for development. Neither is an Apple-notarized release. Before distributing an app, check every nested executable for external libraries, sign with Developer ID and a secure timestamp, notarize, staple the ticket, then test a fresh download on another Mac. See [Apple’s distribution guidance](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution).
 
@@ -201,7 +209,7 @@ The test build and locally signed builds are for development. Neither is an Appl
 
 The hardened app links Rust statically. Signed builds use a separate hardened **MWArchiveReader** for opening existing encrypted archives. Both processes check each other’s signing certificate and identifier. The service has its own version and only reads one fixed Keychain service. The signing step caches the verified signed reader separately from the app version. Build 13 sets the [XPC login session option](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingXPCServices.html) so the reader can use the login Keychain. Before and after moving the signed preview, the script checks that the app and reader report the same security session. This test never requests the archive key. The first real launch still needs to verify access.
 
-macOS may ask for initial approval for **MWArchiveReader**, and again if the reader or certificate changes. Only approve a request for the expected component when opening a build you trust. Never put a password in a terminal command or chat. The local certificate alone was insufficient to prevent repeated prompts from the changing app executable. A self-signed build can have no Apple Team ID. Keychain can then distinguish builds by their executable hashes. To inspect a signed copy without opening the archive, run `bash Bridge/signing.sh report build/Signed-0.1.3-37/macWhatsApp.app`.
+macOS may ask for initial approval for **MWArchiveReader**, and again if the reader or certificate changes. Only approve a request for the expected component when opening a build you trust. Never put a password in a terminal command or chat. The local certificate alone was insufficient to prevent repeated prompts from the changing app executable. A self-signed build can have no Apple Team ID. Keychain can then distinguish builds by their executable hashes. To inspect a signed copy without opening the archive, run `bash Bridge/signing.sh report build/Signed-0.1.3-40/macWhatsApp.app`.
 
 For successive builds, prefer a consistent Apple Development or Developer ID Application identity if one is available. In your Mac’s Terminal, `security find-identity -v -p codesigning` lists usable identities. Choose the appropriate public certificate fingerprint for `MW_SIGN_IDENTITY` below. Changing signers can require approval again. Keep the archive entry and its access controls intact.
 
@@ -209,9 +217,9 @@ To use an existing local code signing identity named **macWhatsApp Local Develop
 
 For subsequent builds on this Mac, quit the app and double-click **Build.command**. It checks the configured certificate before building, verifies the app and its bundled components, then launches the app. A missing or unusable pinned identity stops the build. A fresh checkout without a pin uses an ad hoc signature with a warning. The build scripts leave the archive key and its access permissions alone.
 
-Use `make preview verify-preview` only for an explicit ad hoc build in `build/Preview-0.1.3-37/`. This keeps the normal signing configuration and bundle separate. The preview uses the same account and settings as the regular app. Quit the other copy first. The Keychain prompt can recur on every ad hoc build.
+Use `make preview verify-preview` only for an explicit ad hoc build in `build/Preview-0.1.3-40/`. This keeps the normal signing configuration and bundle separate. The preview uses the same account and settings as the regular app. Quit the other copy first. The Keychain prompt can recur on every ad hoc build.
 
-If the local build environment cannot use the login Keychain, open **SignPreview.command** in Finder after the preview checks pass. It verifies the preview, tests the configured identity on two different executables, then signs a separate copy in `build/Signed-0.1.3-37/`. Running it again verifies and reveals that same signed copy even if the preview was removed. Use a new build number for changed code. Quit the previous app before opening the signed copy. Subsequent normal builds need the same certificate. Never enter your Keychain password in a script or chat.
+If the local build environment cannot use the login Keychain, open **SignPreview.command** in Finder after the preview checks pass. It verifies the preview, tests the configured identity on two different executables, then signs a separate copy in `build/Signed-0.1.3-40/`. Running it again verifies and reveals that same signed copy even if the preview was removed. Use a new build number for changed code. Quit the previous app before opening the signed copy. Subsequent normal builds need the same certificate. Never enter your Keychain password in a script or chat.
 
 ## Try the offline demo
 
@@ -229,6 +237,8 @@ If macOS blocks the downloaded app, build the demo locally from the source you r
 Try voting in **Weekend Hikes** or searching for **coffee**. Use a message’s ellipsis to reply, react, star or forward. Command-click or Shift-click the margins of messages to select several. Right-click a chat for organization, group and audio controls. Clicking **+** by the composer opens the sharing menu. Some actions require a live account.
 
 ## Keyboard shortcuts
+
+With a chat open, start typing from the chat list to write a message to the selected contact. Both search boxes keep keyboard focus while you use them. When you explicitly select a message in the transcript, its keyboard shortcuts remain available.
 
 | Shortcut | Action |
 | --- | --- |
@@ -274,7 +284,7 @@ make check-live
 open build/macWhatsApp.app
 ```
 
-`make check-live` runs the bridge tests against the actual ZapFast crate before making and verifying the release app. To stage a separate bundle under `build/Update-0.1.3-37/`, run `MW_STAGE_UPDATE=1 make app verify-live`. `make app` builds just the live target. A dependency failure stops the build. The scripts never silently substitute the demo. To exercise the finished binary without connecting, use `open -n build/macWhatsApp.app --args --demo` when no live instance is running.
+`make check-live` runs the bridge tests against the actual ZapFast crate before making and verifying the release app. To stage a separate bundle under `build/Update-0.1.3-40/`, run `MW_STAGE_UPDATE=1 make app verify-live`. `make app` builds just the live target. A dependency failure stops the build. The scripts never silently substitute the demo. To exercise the finished binary without connecting, use `open -n build/macWhatsApp.app --args --demo` when no live instance is running.
 
 **Before linking**, read [ZapFast’s account safety notice](https://zapfast.rocks/what-is-zapfast/#account-safety). This client is unofficial and unaffiliated with WhatsApp or Meta. Using an unofficial client can put the account at risk of restriction. To link, open WhatsApp on your phone, choose **Linked Devices → Link a Device** and scan the QR code in the live window. The phone-number option displays a pairing code. Keep both codes private. The demo cannot be linked.
 

@@ -83,6 +83,14 @@ static dispatch_queue_t MWSourcesQueue(void) {
 }
 static const NSUInteger MWApplePage=160;
 
+// One explicit Link Histories action can span several Contacts snapshots.
+@interface MWHistoryReview : NSObject
+@property NSUInteger lockGeneration;
+@property BOOL awaitingPermission;
+@end
+@implementation MWHistoryReview
+@end
+
 @interface MWMessagesSession : NSObject
 @property NSString *uid, *jid, *phone, *name, *owner;
 @property MWTimeline *timeline;
@@ -95,26 +103,39 @@ static const NSUInteger MWApplePage=160;
 @property BOOL whatsAppOnly;
 @property NSURL *folder;
 @property NSTimer *timer;
-@property BOOL accessing, busy, pendingOlder, failed, ready, showPicker, announce, contactsAuthorized;
+@property BOOL accessing, busy, pendingOlder, failed, ready, announce, contactsAuthorized;
+@property MWHistoryReview *review;
+@property (readonly) BOOL showPicker;
 @property NSUInteger generation;
 @property NSTimeInterval lastMediaCheck, lastRead, retryAfter;
-@property id contactObserver;
+@property id contactObserver, reviewEndObserver;
 @end
 @implementation MWMessagesSession
+- (BOOL)showPicker { return _review && !_review.awaitingPermission; }
 - (void)dealloc {
     [_timer invalidate];
     if (_accessing) [_folder stopAccessingSecurityScopedResource];
     if (_contactObserver) [NSNotificationCenter.defaultCenter removeObserver:_contactObserver];
+    if (_reviewEndObserver) [NSNotificationCenter.defaultCenter removeObserver:_reviewEndObserver];
 }
 @end
 
 @interface MWApp (ApplePrivate)
 - (void)loadMessagesSession:(MWMessagesSession *)s older:(BOOL)older poll:(BOOL)poll;
 - (void)reviewAddresses:(MWMessagesSession *)s;
+- (void)refreshHistoryContacts:(MWMessagesSession *)s;
 - (void)chooseMessagesFolder:(MWAccount *)account options:(NSDictionary *)options;
 @end
 
 @implementation MWApp (MessagesHistory)
+- (CNAuthorizationStatus)historyContactsStatus {
+    return [CNContactStore authorizationStatusForEntityType:CNEntityTypeContacts];
+}
+- (void)requestHistoryContactsAccess:(void (^)(BOOL,NSError *))completion {
+    [[CNContactStore new] requestAccessForEntityType:CNEntityTypeContacts completionHandler:completion];
+}
+- (NSArray *)historyContactCards { return [MWAppleContacts loadCards:NULL]; }
+
 - (void)resetMessagesSession {
     if (_messagesSession) {
         _messagesSession.generation++;
@@ -227,7 +248,7 @@ static const NSUInteger MWApplePage=160;
         // invalidates it. A new card must never inherit a previous match.
         BOOL cardsFailed=NO;
         if (!older && (!matcher || (all && ![all isEqual:handles]))) {
-            NSArray *cards=useContacts ? [MWAppleContacts loadCards:NULL] : nil;
+            NSArray *cards=useContacts ? [weak historyContactCards] : nil;
             cardsFailed=useContacts && !cards;
             matcher=[[MWAppleContacts alloc] initWithCards:cards ?: @[] handles:all ?: @[]];
         }
@@ -341,15 +362,44 @@ static const NSUInteger MWApplePage=160;
         });
     }});
 }
+- (void)refreshHistoryAfterSheet:(MWMessagesSession *)s {
+    if (s.reviewEndObserver) return;
+    __weak MWApp *owner=self;
+    __weak MWMessagesSession *session=s;
+    s.reviewEndObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidEndSheetNotification
+        object:_window queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+            dispatch_async(dispatch_get_main_queue(),^{ [owner refreshHistoryContacts:session]; });
+        }];
+}
+- (void)refreshHistoryContacts:(MWMessagesSession *)s {
+    if (![self currentMessagesSession:s]) return;
+    BOOL allowed=[s.config[@"contacts"] boolValue] && [self historyContactsStatus]==CNAuthorizationStatusAuthorized;
+    if (allowed==s.contactsAuthorized && [_window.attachedSheet isKindOfClass:MWAddressPicker.class]) {
+        // A late store notification must not close the freshly opened sheet
+        // or discard edits. Refresh after dismissal unless access changed.
+        [self refreshHistoryAfterSheet:s];
+        return;
+    }
+    if (allowed!=s.contactsAuthorized && _sidebarLinks) [self resetSidebarLinks];
+    MWHistoryReview *review=s.review;
+    [self resetMessagesSession];
+    [self render];
+    MWMessagesSession *next=_messagesSession;
+    if (review && review.lockGeneration==_lockGeneration && [self currentMessagesSession:next] &&
+        [next.uid isEqual:s.uid] && [next.owner isEqual:s.owner] && [next.jid isEqual:s.jid] &&
+        [next.phone isEqual:s.phone]) {
+        next.review=review;
+        if (next.showPicker) [self reviewAddresses:next];
+    }
+}
 - (void)pollMessagesHistory {
     MWMessagesSession *s=_messagesSession;
     // Messages may have keyboard focus while both windows are visible.
     if (![self currentMessagesSession:s] || !_window.visible || _window.miniaturized ||
         _locked) return;
-    BOOL allowed=[s.config[@"contacts"] boolValue] && [CNContactStore authorizationStatusForEntityType:CNEntityTypeContacts]==CNAuthorizationStatusAuthorized;
+    BOOL allowed=[s.config[@"contacts"] boolValue] && [self historyContactsStatus]==CNAuthorizationStatusAuthorized;
     if (s.contactsAuthorized!=allowed) {
-        if (_sidebarLinks) [self resetSidebarLinks];
-        [self resetMessagesSession]; [self render]; return;
+        [self refreshHistoryContacts:s]; return;
     }
     if (s.retryAfter>NSProcessInfo.processInfo.systemUptime) return;
     if (_yearHistory) [self refreshYearAttachments];
@@ -368,18 +418,21 @@ static const NSUInteger MWApplePage=160;
     NSString *phone=[_store phoneForDirectChat:jid] ?: @"";
     NSString *name=MWName(_store.chats[jid]);
     NSString *owner=_store.me[@"id"] ?: @"";
-    if (![s.uid isEqual:_active.uid] || ![s.owner isEqual:owner] || ![s.jid isEqual:jid] || ![s.phone isEqual:phone] || ![s.name isEqual:name]) {
+    BOOL sameChat=[s.uid isEqual:_active.uid] && [s.owner isEqual:owner] && [s.jid isEqual:jid] && [s.phone isEqual:phone];
+    if (!sameChat || ![s.name isEqual:name]) {
         // A direct chat switch can share a contact index but never shares messages,
         // suggestions, page cursors or decisions for another conversation.
         NSDictionary *config=[Prefs dictionaryForKey:MWHistoryKey(_active.uid)] ?: @{@"contacts":@YES};
         BOOL only=![config[@"folder"] isKindOfClass:NSData.class];
-        BOOL useCards=[config[@"contacts"] boolValue] && [CNContactStore authorizationStatusForEntityType:CNEntityTypeContacts]==CNAuthorizationStatusAuthorized;
+        BOOL useCards=[config[@"contacts"] boolValue] && [self historyContactsStatus]==CNAuthorizationStatusAuthorized;
         BOOL reuse=[s.uid isEqual:_active.uid] && [s.config isEqual:config] && s.contactsAuthorized==useCards;
+        MWHistoryReview *review=sameChat ? s.review : nil;
         MWAppleContacts *cached=reuse ? s.index : nil;
         NSArray *addresses=reuse ? s.handles : nil;
         [self resetMessagesSession];
         if (only && ![self canLinkChat:jid]) return whatsapp;
         _messagesSession=s=[MWMessagesSession new];
+        s.review=review;
         s.whatsAppOnly=only; s.owner=owner;
         s.uid=_active.uid; s.jid=jid; s.phone=phone; s.name=name; s.timeline=[MWTimeline new];
         s.config=config;
@@ -392,8 +445,7 @@ static const NSUInteger MWApplePage=160;
             __weak MWMessagesSession *session=s;
             s.contactObserver=[NSNotificationCenter.defaultCenter addObserverForName:CNContactStoreDidChangeNotification
                 object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
-                    MWApp *app=weak;
-                    if ([app currentMessagesSession:session]) { [app resetMessagesSession]; [app render]; }
+                    [weak refreshHistoryContacts:session];
                 }];
         }
         [self loadMessagesSession:s older:NO poll:NO];
@@ -413,10 +465,10 @@ static const NSUInteger MWApplePage=160;
     if (!s.busy) [self loadMessagesSession:s older:YES poll:NO];
     return YES;
 }
-static NSString *ContactsHint(MWMessagesSession *s) {
+- (NSString *)contactsHintForSession:(MWMessagesSession *)s {
     if (![s.config[@"contacts"] boolValue]) return @"Contacts matching is off. Enable it in File → Messages History…";
     if (!s.contactsAuthorized) {
-        CNAuthorizationStatus status=[CNContactStore authorizationStatusForEntityType:CNEntityTypeContacts];
+        CNAuthorizationStatus status=[self historyContactsStatus];
         if (status==CNAuthorizationStatusNotDetermined) return @"Contacts access is pending. Use File → Messages History… to enable it.";
         if (status==CNAuthorizationStatusRestricted) return @"This Mac restricts access to Contacts.";
         return @"Allow macWhatsApp in System Settings → Privacy & Security → Contacts.";
@@ -432,18 +484,21 @@ static NSString *ContactsHint(MWMessagesSession *s) {
     return @"Using Contacts to match phone numbers and email addresses.";
 }
 - (void)reviewAddresses:(MWMessagesSession *)s {
-    if (![self currentMessagesSession:s] || _window.attachedSheet) return;
-    if (!s.ready && !s.failed && !(s.whatsAppMatch && [self canLinkChat:s.jid])) { s.showPicker=YES; return; }
-    s.showPicker=NO;
+    if (![self currentMessagesSession:s] || !s.showPicker) return;
+    // AppKit may still be dismissing the permission sheet on callback.
+    if (_window.attachedSheet) { [self refreshHistoryAfterSheet:s]; return; }
+    if (s.review.lockGeneration!=_lockGeneration || ![self canReviewHistories]) { s.review=nil; return; }
+    if (!s.ready && !s.failed && !(s.whatsAppMatch && [self canLinkChat:s.jid])) return;
+    s.review=nil;
     NSDictionary *messages=s.whatsAppOnly || !s.ready ? nil :
         @{@"handles":s.handles ?: @[],@"matched":s.match[@"matched"] ?: @[],@"suggested":s.match[@"suggested"] ?: @[],
           @"noHistory":s.match[@"noHistory"] ?: @[],@"included":s.included ?: @[],
-          @"related":s.related ?: @[],@"contactsHint":ContactsHint(s)};
+          @"related":s.related ?: @[],@"contactsHint":[self contactsHintForSession:s]};
     NSDictionary *whatsApp=[self whatsAppPickerForChat:s.jid matches:s.whatsAppMatch];
     if (!messages && !whatsApp) { [self messagesHistory:nil]; return; }
     if (whatsApp && !messages) {
         NSMutableDictionary *status=whatsApp.mutableCopy;
-        status[@"contactsHint"]=ContactsHint(s);
+        status[@"contactsHint"]=[self contactsHintForSession:s];
         if (!s.whatsAppOnly) status[@"messagesHint"]=s.failed ? @"Messages is unavailable. Check File → Messages History…" :
             @"Messages is busy. Reopen Link Histories in a moment to include it.";
         whatsApp=status.copy;
@@ -500,16 +555,26 @@ static NSString *ContactsHint(MWMessagesSession *s) {
     if (![self canReviewHistories]) return;
     if (!_messagesSession) [self render];
     MWMessagesSession *session=_messagesSession;
-    if (!session) return;
+    if (![self currentMessagesSession:session]) return;
+    if (session.review && session.review.lockGeneration==_lockGeneration) return;
+    MWHistoryReview *review=[MWHistoryReview new];
+    review.lockGeneration=_lockGeneration;
+    session.review=review;
     // A newly signed copy may not have a decision yet. Only request access
     // on explicit review when Contacts matching is enabled, never on a timer.
     if ([session.config[@"contacts"] boolValue] &&
-        [CNContactStore authorizationStatusForEntityType:CNEntityTypeContacts]==CNAuthorizationStatusNotDetermined) {
-        [[CNContactStore new] requestAccessForEntityType:CNEntityTypeContacts completionHandler:^(BOOL granted,NSError *error){
+        [self historyContactsStatus]==CNAuthorizationStatusNotDetermined) {
+        review.awaitingPermission=YES;
+        [self requestHistoryContactsAccess:^(BOOL granted,NSError *error){
             dispatch_async(dispatch_get_main_queue(),^{
-                if (![self currentMessagesSession:session]) return;
-                [self resetMessagesSession]; [self render];
-                if (self->_messagesSession) [self reviewAddresses:self->_messagesSession];
+                // Activation or a Contacts change can rebuild the session
+                // before this callback. Resume only this original request.
+                MWMessagesSession *current=self->_messagesSession;
+                if (current.review!=review || review.lockGeneration!=self->_lockGeneration) return;
+                review.awaitingPermission=NO;
+                if (current.contactsAuthorized==([self historyContactsStatus]==CNAuthorizationStatusAuthorized))
+                    [self reviewAddresses:current];
+                else [self refreshHistoryContacts:current];
             });
         }];
         return;

@@ -7,7 +7,7 @@
 <key>CFBundleIdentifier</key><string>org.macWhatsApp.__ID__</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>0.1.3</string>
-<key>CFBundleVersion</key><string>37</string>
+<key>CFBundleVersion</key><string>40</string>
 <key>NSContactsUsageDescription</key><string>Match contact names, phone numbers and email addresses to show your Messages and WhatsApp conversations together on this Mac.</string>
 <key>CFBundleIconFile</key><string>macWhatsApp</string>
 <key>NSHighResolutionCapable</key><true/>

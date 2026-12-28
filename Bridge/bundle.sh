@@ -15,13 +15,13 @@ if [[ "${1:-}" == demo ]]; then
     extra=(Tests/WindowTests.m -lc++)
 elif [[ "${1:-}" == preview ]]; then
     echo "Building a separate ad hoc preview. Keychain may prompt again." >&2
-    dir=build/Preview-0.1.3-37
+    dir=build/Preview-0.1.3-40
 elif [[ "${1:-}" == portable-test ]]; then
     echo "Building an ad hoc test app with Finder import. This build is not notarized." >&2
-    dir=build/PortableTest-0.1.3-37
+    dir=build/PortableTest-0.1.3-40
 else
     signer=$(bash Bridge/signing.sh identity)
-    if [[ "${MW_STAGE_UPDATE:-0}" == 1 ]]; then dir=build/Update-0.1.3-37; fi
+    if [[ "${MW_STAGE_UPDATE:-0}" == 1 ]]; then dir=build/Update-0.1.3-40; fi
 fi
 mkdir -p "$dir"
 dest="$dir/$name.app"

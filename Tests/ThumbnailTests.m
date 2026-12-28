@@ -79,6 +79,44 @@ static void testPreloading(NSString *directory) {
     assert(after.image);
 }
 
+static void testLinkPosters(NSString *directory) {
+    MWThumbnails *loader=[MWThumbnails new];
+    NSOperationQueue *queue=[loader valueForKey:@"queue"];
+    NSString *path=[directory stringByAppendingPathComponent:@"unrelated.jpg"];
+    assert([jpeg(20,80) writeToFile:path atomically:YES]);
+    NSString *url=@"https://example.invalid/reel/demo/";
+    NSDictionary *content=@{@"kind":@"text", @"text":url, @"preview":@{@"url":url},
+                            @"media":@{@"path":path}};
+    NSString *poster=[jpeg(640,320) base64EncodedStringWithOptions:0];
+    NSDictionary *link=@{@"content":content, @"poster":poster};
+    NSMutableDictionary *once=content.mutableCopy;
+    once[@"view_once"]=@YES;
+    NSString *oversized=[@"" stringByPaddingToLength:128*1024+1 withString:@"A" startingAtIndex:0];
+    NSArray *excluded=@[@{@"content":content},
+                        @{@"content":content, @"poster":oversized},
+                        @{@"content":content, @"poster":poster, @"apple":@YES},
+                        @{@"content":content, @"poster":poster, @"view_once":@YES},
+                        @{@"content":once, @"poster":poster}];
+
+    // Neither the preview URL nor a valid file path may start a job for text.
+    queue.suspended=YES;
+    [loader warm:excluded];
+    for (NSDictionary *message in excluded) assert(!load(loader,message).image);
+    assert(!jobCount(loader) && !queue.operationCount);
+    [loader warm:@[link]];
+    TestImageView *visible=load(loader,link), *reused=load(loader,link);
+    [loader load:excluded.firstObject into:reused];
+    assert(jobCount(loader)==1 && queue.operationCount==1);
+    queue.suspended=NO;
+    drain(loader);
+    NSImageRep *rep=visible.image.representations.firstObject;
+    assert(rep.pixelsWide==384 && rep.pixelsHigh==192 && !reused.image);
+    assert(load(loader,link).image==visible.image);
+    for (NSDictionary *message in excluded) assert(!load(loader,message).image);
+    assert(!jobCount(loader));
+    puts("PASS embedded link posters, URL and path isolation, privacy and cell reuse");
+}
+
 static void testReuseAndCancellation(NSString *path) {
     MWThumbnails *loader=[MWThumbnails new];
     NSOperationQueue *queue=[loader valueForKey:@"queue"];
@@ -217,6 +255,7 @@ int main(void) { @autoreleasepool {
     NSString *directory=[NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
     assert([NSFileManager.defaultManager createDirectoryAtPath:directory withIntermediateDirectories:NO attributes:nil error:nil]);
     testPreloading(directory);
+    testLinkPosters(directory);
     testReuseAndCancellation([directory stringByAppendingPathComponent:@"a.jpg"]);
     testInvalidData([directory stringByAppendingPathComponent:@"broken.jpg"]);
     testMovie([directory stringByAppendingPathComponent:@"video.mov"]);

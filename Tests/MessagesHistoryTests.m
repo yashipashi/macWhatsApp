@@ -3,6 +3,7 @@
 #import "MWTimeline.h"
 #import "MWAppleContacts.h"
 #import "MWAppleReader.h"
+#import <Contacts/Contacts.h>
 #import <sqlite3.h>
 #import <assert.h>
 
@@ -30,6 +31,7 @@ static void waitForCount(NSUInteger expected) {
 @interface MWHistoryHost : NSWindow
 @property NSWindow *current;
 @property BOOL simulatedVisible;
+@property NSUInteger presentations;
 @property (copy) void (^respond)(NSModalResponse);
 @end
 @implementation MWHistoryHost
@@ -37,6 +39,7 @@ static void waitForCount(NSUInteger expected) {
 - (NSWindow *)attachedSheet { return _current; }
 - (void)beginSheet:(NSWindow *)sheet completionHandler:(void (^)(NSModalResponse))completion {
     assert(!_current && !_respond);
+    _presentations++;
     _current=sheet;
     _respond=completion;
 }
@@ -596,6 +599,110 @@ static void waitUntil(BOOL (^ready)(void)) {
     [self render]; assert(!screen.count && !_messagesSession);
 }
 @end
+
+// Emulate the permission prompt, activation and store-change notifications
+// without requesting permission or consulting the user's address book.
+@interface MWPermissionTestApp : MWApp
+@property CNAuthorizationStatus permission;
+@property (copy) void (^answer)(BOOL, NSError *);
+@end
+@implementation MWPermissionTestApp
+- (CNAuthorizationStatus)historyContactsStatus { return _permission; }
+- (void)requestHistoryContactsAccess:(void (^)(BOOL, NSError *))completion {
+    assert(!_answer && _permission==CNAuthorizationStatusNotDetermined);
+    _answer=completion;
+}
+- (NSArray *)historyContactCards {
+    assert(self.permission==CNAuthorizationStatusAuthorized);
+    return @[@{@"name":@"Jordan Kim",@"phones":@[@"+12025550123",@"+12025550124"]}];
+}
+- (void)exercisePermission:(NSURL *)dir {
+    _cover=(id)[NSView new]; _cover.hidden=YES;
+    _active=[MWAccount new]; _active.uid=NSUUID.UUID.UUIDString; _store=[MWStore new];
+    [_store apply:@{@"type":@"Me",@"id":@"owner@example.invalid"}];
+    for (NSString *jid in @[peer,other])
+        _store.chats[jid]=@{@"id":jid,@"kind":@"direct",@"name":@"Jordan Kim"};
+    MWHistoryHost *host=[[MWHistoryHost alloc] initWithContentRect:NSMakeRect(0,0,820,600)
+        styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+    _window=host;
+    host.simulatedVisible=YES;
+    void (^start)(void)=^{
+        [self resetMessagesSession];
+        self.permission=CNAuthorizationStatusNotDetermined;
+        self->_store.selection=peer;
+        [self render];
+        assert(!self.answer && !host.current);
+        [self messagesAddresses:nil];
+        assert(self.answer && !host.current);
+    };
+    void (^finish)(void)=^{
+        void (^completion)(BOOL,NSError *)=self.answer;
+        self.answer=nil;
+        completion(self.permission==CNAuthorizationStatusAuthorized,nil);
+    };
+    void (^changed)(void)=^{
+        [NSNotificationCenter.defaultCenter postNotificationName:CNContactStoreDidChangeNotification object:nil];
+    };
+    for (NSUInteger i=0;i<3;i++) {
+        start();
+        BOOL granted=i!=2;
+        self.permission=granted ? CNAuthorizationStatusAuthorized : CNAuthorizationStatusDenied;
+        // Activation can refresh the current chat before the prompt returns.
+        if (i==0) [self pollMessagesHistory];
+        if (i==2) changed();
+        finish();
+        // Conversely a change can arrive while the approved index is loading.
+        if (i==1) dispatch_async(dispatch_get_main_queue(),changed);
+        waitUntil(^BOOL{ return host.current!=nil; });
+        MWAddressPicker *picker=(id)host.current;
+        assert([picker isKindOfClass:MWAddressPicker.class] && picker.canRemainOpen());
+        NSTableView *table=[picker valueForKey:@"table"];
+        assert(table.numberOfRows==1);
+        assert([[self linkedWhatsAppChats:peer] containsObject:other]==granted);
+        changed();
+        [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.04]];
+        assert(host.current==picker && picker.canRemainOpen());
+        [host endSheet:picker returnCode:NSModalResponseCancel];
+        [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.04]];
+        assert(!host.current && host.presentations==i+1);
+    }
+    // A late reply must not open a sheet for a different person, or after
+    // the lock cycle completed even if the same chat is visible again.
+    for (NSUInteger i=0;i<2;i++) {
+        start();
+        if (i==0) _store.selection=other;
+        else { _lockGeneration++; _locked=YES; [self render]; _locked=NO; }
+        self.permission=CNAuthorizationStatusAuthorized;
+        [self render];
+        finish();
+        [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.08]];
+        assert(!host.current && host.presentations==3);
+    }
+    // A connected Messages database can finish loading before AppKit
+    // detaches the prompt. Repeated actions must yield just one picker.
+    NSString *key=[_active.uid stringByAppendingString:@".MessagesHistory"];
+    NSData *bookmark=[dir bookmarkDataWithOptions:NSURLBookmarkCreationMinimalBookmark includingResourceValuesForKeys:nil relativeToURL:nil error:NULL];
+    [Prefs setObject:@{@"folder":bookmark,@"contacts":@YES} forKey:key];
+    start();
+    [self messagesAddresses:nil];
+    NSWindow *prompt=[[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,200,100)
+        styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+    [host beginSheet:prompt completionHandler:^(NSModalResponse result){}];
+    self.permission=CNAuthorizationStatusAuthorized;
+    finish();
+    waitUntil(^BOOL{ return [self appleHistory] && [(id)self->_messagesSession valueForKey:@"reviewEndObserver"]; });
+    assert(host.current==prompt);
+    [host endSheet:prompt returnCode:NSModalResponseOK];
+    waitUntil(^BOOL{ return [host.current isKindOfClass:MWAddressPicker.class]; });
+    assert([self appleHistory] && host.presentations==5);
+    assert([(NSTableView *)[host.current valueForKey:@"table"] numberOfRows]>=3);
+    [host endSheet:host.current returnCode:NSModalResponseCancel];
+    [self resetMessagesSession];
+    [Prefs removeObjectForKey:key];
+    screen=nil;
+    puts("PASS first Link Histories click across Contacts approval, denial, activation, queued changes, chat switch and lock");
+}
+@end
 int main(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
@@ -620,6 +727,7 @@ int main(void) {
             "INSERT INTO chat_handle_join VALUES(2,2); INSERT INTO message VALUES(167,0,2,'Email alias');"
             "INSERT INTO chat_message_join VALUES(2,166); COMMIT;");
         sqlite3_close(db);
+        [[MWPermissionTestApp new] exercisePermission:dir];
         [[MWFolderTestApp new] exerciseFolderTransition:dir];
         [[MWApp new] exerciseUnifiedLinks:dir];
         [[MWApp new] exerciseHistory:dir];

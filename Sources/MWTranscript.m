@@ -4,6 +4,7 @@
 #import "MWFonts.h"
 #import "MWAnimated.h"
 #import "MWThumbnails.h"
+#import "MWReelPlayer.h"
 #import "MWAppleAttachment.h"
 #import <AVFoundation/AVFoundation.h>
 #import <AVKit/AVKit.h>
@@ -244,6 +245,18 @@ static void MWAttachmentUnavailable(NSWindow *window, NSDictionary *message) {
     }];
 }
 
+static NSURL *MWWebURL(NSString *string);
+
+static NSURL *MWPreviewIdentity(NSURL *url) {
+    if (!url || url.user || url.password) return nil;
+    NSURLComponents *parts=[NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
+    parts.fragment=nil;
+    parts.host=parts.host.lowercaseString;
+    parts.scheme=parts.scheme.lowercaseString;
+    if (!parts.path.length) parts.path=@"/";
+    return parts.URL;
+}
+
 @interface MWEntry : NSObject
 @property (nonatomic, copy) NSDictionary *message;
 @property (nonatomic, strong) NSAttributedString *body, *sizingBody;
@@ -251,6 +264,10 @@ static void MWAttachmentUnavailable(NSWindow *window, NSDictionary *message) {
 @property (nonatomic, copy) NSString *senderTitle, *quoteTitle;
 @property (nonatomic) BOOL own, colored, grouped, endsGroup, system, linked;
 @property (nonatomic, copy) NSString *statusLine, *annotation;
+@property (nonatomic, copy) NSDictionary *linkPreview;
+@property (nonatomic, copy) NSURL *reelURL;
+@property (nonatomic) BOOL hasLinkPoster;
+@property (nonatomic) CGFloat reelHeight;
 - (void)prepareLinks:(NSColor *)accent;
 @property (nonatomic, copy) NSString *extraAction, *extraTitle;
 @property (nonatomic) NSRect extraRect;
@@ -260,6 +277,37 @@ static void MWAttachmentUnavailable(NSWindow *window, NSDictionary *message) {
 @end
 
 @implementation MWEntry
+// Use the first actual web link, never a URL asserted only by the sender's
+// metadata. This also excludes URLs in code spans and generated transcripts.
+- (void)preparePreview:(NSColor *)accent {
+    NSDictionary *c=_message[@"content"];
+    _linkPreview=nil;
+    _reelURL=nil;
+    _hasLinkPoster=NO;
+    if (!_body.length || ![c[@"kind"] isEqual:@"text"] || [c[@"view_once"] boolValue] || [_message[@"view_once"] boolValue]) return;
+    NSDictionary *provided=[c[@"preview"] isKindOfClass:NSDictionary.class] ? c[@"preview"] : nil;
+    BOOL poster=![_message[@"apple"] boolValue] && [_message[@"poster"] length]>0 && [_message[@"poster"] length]<=128*1024;
+    if (!provided && !poster && [_body.string rangeOfString:@"instagram.com/" options:NSCaseInsensitiveSearch].location==NSNotFound) return;
+    [self prepareLinks:accent];
+    __block NSURL *link=nil;
+    [_body enumerateAttribute:NSLinkAttributeName inRange:NSMakeRange(0,_body.length) options:0
+        usingBlock:^(id value, NSRange range, BOOL *stop) {
+            if (![value isKindOfClass:NSURL.class] || !MWWebURL([value absoluteString])) return;
+            link=value;
+            *stop=YES;
+        }];
+    if (!link) return;
+    _reelURL=MWInstagramReelURL(link);
+    NSURL *target=MWWebURL(provided[@"url"]);
+    BOOL matches=_reelURL ? [_reelURL isEqual:MWInstagramReelURL(target)] :
+        [MWPreviewIdentity(link) isEqual:MWPreviewIdentity(target)];
+    if (provided && !matches) poster=NO;
+    if (!matches && !_reelURL && !poster) return;
+    _hasLinkPoster=poster;
+    NSMutableDictionary *preview=matches ? provided.mutableCopy : [NSMutableDictionary new];
+    preview[@"url"]=(_reelURL ?: link).absoluteString;
+    _linkPreview=preview.copy;
+}
 - (void)prepareLinks:(NSColor *)accent {
     if (_linked || !_body.length) return;
     NSMutableAttributedString *linked=_body.mutableCopy;
@@ -312,6 +360,7 @@ static void MWAttachmentUnavailable(NSWindow *window, NSDictionary *message) {
         }
         _body = MWMessageParagraphs(_sizingBody);
         _linked=_linked || !MWMightContainLinks(_body.string);
+        [self preparePreview:accent];
         _reaction = MWReactions(_message[@"reactions"]);
         if ([_message[@"apple"] boolValue]) {
             if (MWMapsURL(c)) {
@@ -366,7 +415,7 @@ static void MWAttachmentUnavailable(NSWindow *window, NSDictionary *message) {
     BOOL compact = _body.length && inner+2<maxWidth &&
         [_body.string rangeOfCharacterFromSet:NSCharacterSet.newlineCharacterSet].location == NSNotFound;
     if (_annotation.length) inner=MAX(inner,MWTextWidth(_annotation,MWFont(11,NSFontWeightMedium)));
-    if (_message[@"quoted"] || c[@"preview"]) inner = MAX(inner, 245);
+    if (_message[@"quoted"] || _linkPreview) inner = MAX(inner, _reelURL ? 326 : _hasLinkPoster ? 285 : 245);
     if (_author.length) inner = MAX(inner, MWTextWidth(_author, MWFont(12, NSFontWeightSemibold)));
     if ([_message[@"forwarded"] boolValue]) inner = MAX(inner, 100);
     if (c[@"options"] || c[@"card"]) inner = MAX(inner, 276);
@@ -431,9 +480,11 @@ static void MWAttachmentUnavailable(NSWindow *window, NSDictionary *message) {
         _text = NSMakeRect(left, y, textWidth, ceil(height) + 1);
         y = NSMaxY(_text);
     }
-    if (c[@"preview"]) {
-        _preview = NSMakeRect(left - 4, y + 6, inner + 8, 47);
-        y += 53;
+    _preview=NSZeroRect;
+    if (_linkPreview) {
+        CGFloat h=_reelHeight ?: (_reelURL ? (_hasLinkPoster ? 118 : 74) : _hasLinkPoster ? 78 : 47);
+        _preview = NSMakeRect(left - 4, y + 6, inner + 8, h);
+        y = NSMaxY(_preview);
     }
     NSUInteger count = MIN(12UL, [c[@"options"] count] ?: [c[@"card"][@"buttons"] count]);
     if (count) {
@@ -505,6 +556,11 @@ static NSString *MWPreviewPath(NSDictionary *message) {
 
 @class MWBubbleCell;
 @interface MWTranscript () <NSTableViewDelegate, NSTableViewDataSource, QLPreviewPanelDataSource, QLPreviewPanelDelegate>
+@property (nonatomic, strong) MWReelPlayer *reelPlayer;
+@property (nonatomic, strong) MWEntry *reelEntry;
+- (void)playReel:(MWEntry *)entry;
+- (void)closeReel;
+- (void)checkReelVisibility;
 @property (nonatomic, strong) NSTableView *table;
 @property (nonatomic, strong) MWThumbnails *thumbnails;
 @property (nonatomic) BOOL scrollingDown, preparedDown, hasPreparedWindow, hasMedia;
@@ -656,7 +712,9 @@ static NSString *MWPreviewPath(NSDictionary *message) {
 
 #pragma mark - Selectable cells
 
+@class MWLinkPoster;
 @interface MWBubbleCell : NSTableCellView
+@property (nonatomic, strong) MWLinkPoster *linkPoster;
 @property (nonatomic,weak) NSButton *transferButton;
 - (void)updateTransfer;
 @property (nonatomic, weak) MWTranscript *owner;
@@ -810,6 +868,46 @@ static NSMenuItem *MWMenuAction(NSMenu *menu, NSString *title, NSString *symbol,
     return item;
 }
 
+// ImageIO fills this view asynchronously. Keep the Play glyph visible if
+// WhatsApp supplied no picture or the JPEG could not be decoded.
+@interface MWLinkPoster : NSImageView
+@property BOOL reel;
+@end
+@implementation MWLinkPoster
+- (NSView *)hitTest:(NSPoint)point { return nil; }
+- (void)drawRect:(NSRect)dirty {
+    NSRect r=self.bounds;
+    [NSGraphicsContext saveGraphicsState];
+    [[NSBezierPath bezierPathWithRoundedRect:r xRadius:6 yRadius:6] addClip];
+    NSSize size=self.image.size;
+    if (size.width>0 && size.height>0) {
+        CGFloat scale=MAX(NSWidth(r)/size.width,NSHeight(r)/size.height);
+        CGFloat w=size.width*scale,h=size.height*scale;
+        [self.image drawInRect:NSMakeRect(NSMidX(r)-w/2,NSMidY(r)-h/2,w,h) fromRect:NSZeroRect
+            operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
+    } else if (_reel) {
+        NSGradient *gradient=[[NSGradient alloc] initWithColors:@[
+            [NSColor colorWithSRGBRed:1 green:.57 blue:.20 alpha:1],
+            [NSColor colorWithSRGBRed:.84 green:.13 blue:.40 alpha:1],
+            [NSColor colorWithSRGBRed:.38 green:.18 blue:.78 alpha:1]]];
+        [gradient drawInRect:r angle:55];
+    }
+    if (_reel) {
+        CGFloat x=NSMidX(r),y=NSMidY(r);
+        [[NSColor colorWithWhite:0 alpha:.48] setFill];
+        [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(x-18,y-18,36,36)] fill];
+        NSBezierPath *triangle=[NSBezierPath bezierPath];
+        [triangle moveToPoint:NSMakePoint(x-5,y-8)];
+        [triangle lineToPoint:NSMakePoint(x+8,y)];
+        [triangle lineToPoint:NSMakePoint(x-5,y+8)];
+        [triangle closePath];
+        [NSColor.whiteColor setFill];
+        [triangle fill];
+    }
+    [NSGraphicsContext restoreGraphicsState];
+}
+@end
+
 @implementation MWBubbleCell {
     // These views and backing layers are expensive to create during a
     // fling. Allocate each at most once per recycled cell. Only _poster,
@@ -818,12 +916,13 @@ static NSMenuItem *MWMenuAction(NSMenu *menu, NSString *title, NSString *symbol,
     NSImageView *_posterView;
     NSButton *_videoButton, *_fileButton;
     MWVideoPreviewButton *_quickLookButton;
+    NSButton *_reelButton;
     BOOL _hasPlaybackOverlay;
 }
 - (BOOL)isFlipped { return YES; }
 - (void)resetCursorRects {
     [super resetCursorRects];
-    if (NSIsEmptyRect(_entry.preview) || !MWWebURL(_entry.message[@"content"][@"preview"][@"url"])) return;
+    if (NSIsEmptyRect(_entry.preview) || _entry.reelHeight || !MWWebURL(_entry.linkPreview[@"url"])) return;
     NSRect rect=NSIntersectionRect(_entry.preview,self.visibleRect);
     if (!NSIsEmptyRect(rect)) [self addCursorRect:rect cursor:NSCursor.pointingHandCursor];
 }
@@ -880,6 +979,17 @@ static NSMenuItem *MWMenuAction(NSMenu *menu, NSString *title, NSString *symbol,
 }
 - (void)resetMedia {
     if (!_entry) return;
+    if (_linkPoster) {
+        [_owner.thumbnails detach:_linkPoster];
+        [_linkPoster removeFromSuperview];
+        _linkPoster=nil;
+    }
+    [_reelButton removeFromSuperview];
+    _reelButton=nil;
+    if (_owner.reelPlayer.superview==self) {
+        [_owner.reelPlayer removeFromSuperview];
+        [_owner checkReelVisibility];
+    }
     if (_movie) {
         [_movie.player pause];
         [self releaseMovie];
@@ -952,7 +1062,10 @@ static NSMenuItem *MWMenuAction(NSMenu *menu, NSString *title, NSString *symbol,
         }
         if ((!q[@"chat"] || [q[@"chat"] isEqual:_entry.message[@"chat"]]) && _owner.indices[q[@"id"] ?: @""]) [_owner jumpToMessage:q[@"id"]];
         else [_owner notify:@"quote" message:_entry.message value:q];
-    } else if (NSPointInRect(p, _entry.preview)) MWOpenWeb(_entry.message[@"content"][@"preview"][@"url"]);
+    } else if (NSPointInRect(p, _entry.preview)) {
+        if (_entry.reelURL) [self playReel:nil];
+        else MWOpenWeb(_entry.linkPreview[@"url"]);
+    }
     else if (NSPointInRect(p, _entry.reactionRect)) [self more:nil];
     else [super mouseDown:event];
 }
@@ -1126,6 +1239,7 @@ static NSMenuItem *MWMenuAction(NSMenu *menu, NSString *title, NSString *symbol,
         MWAttachmentUnavailable(self.window,_entry.message);
         return;
     }
+    if (![c[@"gif"] boolValue]) [_owner closeReel];
     if (_movie) { [_movie.player play]; return; }
     BOOL round=[c[@"note"] boolValue];
     _movie=[[AVPlayerView alloc] initWithFrame:_entry.media];
@@ -1324,6 +1438,32 @@ static NSMenuItem *MWMenuAction(NSMenu *menu, NSString *title, NSString *symbol,
         }
     }
 }
+- (void)playReel:(id)sender {
+    if (_entry.reelURL && !_entry.reelHeight) [_owner playReel:_entry];
+}
+- (void)installLinkPreview {
+    NSRect r=_entry.preview;
+    if (_entry.reelHeight && _entry==_owner.reelEntry) {
+        _owner.reelPlayer.frame=r;
+        [self addSubview:_owner.reelPlayer];
+        return;
+    }
+    if (!_entry.hasLinkPoster && !_entry.reelURL) return;
+    CGFloat w=MIN(88,MIN(NSHeight(r)-8,floor(NSWidth(r)*.38)));
+    _linkPoster=[[MWLinkPoster alloc] initWithFrame:NSMakeRect(NSMinX(r)+4,NSMinY(r)+4,w,NSHeight(r)-8)];
+    _linkPoster.reel=(_entry.reelURL!=nil);
+    _linkPoster.accessibilityElement=NO;
+    [self addSubview:_linkPoster];
+    if (_entry.hasLinkPoster) [_owner.thumbnails load:_entry.message into:_linkPoster];
+    if (_entry.reelURL) {
+        _reelButton=[NSButton buttonWithTitle:@"" target:self action:@selector(playReel:)];
+        _reelButton.bordered=NO;
+        _reelButton.frame=r;
+        _reelButton.accessibilityLabel=MWL(@"Play Instagram Reel");
+        _reelButton.toolTip=MWL(@"Load and play this Reel from Instagram");
+        [self addSubview:_reelButton];
+    }
+}
 - (void)configure:(MWEntry *)entry {
     [self resetMedia];
     BOOL previewChanged=!NSIsEmptyRect(_entry.preview) || !NSIsEmptyRect(entry.preview);
@@ -1348,6 +1488,7 @@ static NSMenuItem *MWMenuAction(NSMenu *menu, NSString *title, NSString *symbol,
     }
     _more.frame = NSMakeRect(entry.own ? NSMinX(entry.bubble)-28 : NSMaxX(entry.bubble)+2, NSMinY(entry.bubble)+4, 26, 26);
     if (c[@"media"]) [self installMedia:c];
+    if (entry.linkPreview) [self installLinkPreview];
     if (entry.options.size.height) [self installChoices:c];
     if (entry.extraAction) {
         NSButton *extra = [NSButton buttonWithTitle:entry.extraTitle target:self action:@selector(extraAction:)];
@@ -1427,10 +1568,28 @@ static NSMenuItem *MWMenuAction(NSMenu *menu, NSString *title, NSString *symbol,
         NSRect r = i == 0 ? e.quote : e.preview;
         if (!r.size.height) continue;
         NSDictionary *quote = m[@"quoted"];
-        NSDictionary *preview = m[@"content"][@"preview"];
+        if (i && e.reelHeight) continue;
+        NSDictionary *preview = e.linkPreview;
         NSString *title = i == 0 ? e.quoteTitle : preview[@"title"] ?: [NSURL URLWithString:preview[@"url"] ?: @""].host;
         NSString *subtitle = i == 0 ? quote[@"summary"] : preview[@"description"] ?: preview[@"url"];
         MWFill(r, tint, 6);
+        if (i && _linkPoster) {
+            CGFloat left=NSMaxX(_linkPoster.frame)+10;
+            CGFloat width=NSMaxX(r)-left-7;
+            BOOL reel=e.reelURL!=nil;
+            if (reel && ![preview[@"title"] length]) title=MWL(@"Instagram Reel");
+            if (reel) subtitle=[preview[@"title"] length] ? MWL(@"Instagram · Play in chat") : MWL(@"Play in chat");
+            else if (![preview[@"description"] length]) subtitle=MWWebURL(preview[@"url"]).host;
+            NSFont *font=MWFont(13,NSFontWeightSemibold);
+            CGFloat titleHeight=MWTextWidth(title,font)>width ? 34 : 18;
+            CGFloat y=NSMidY(r)-titleHeight/2-10;
+            if (width>0 && title.length)
+                [title drawWithRect:NSMakeRect(left,y,width,titleHeight)
+                    options:NSStringDrawingUsesLineFragmentOrigin|NSStringDrawingTruncatesLastVisibleLine
+                    attributes:@{NSFontAttributeName:font, NSForegroundColorAttributeName:text}];
+            MWDraw(subtitle,NSMakeRect(left,y+titleHeight+3,width,17),MWFont(12,NSFontWeightRegular),muted,NSTextAlignmentNatural);
+            continue;
+        }
         MWFill(NSMakeRect(r.origin.x, r.origin.y+1, 3, r.size.height-2), accent, 1.5);
         MWDraw(title.length ? title : MWL(@"Message"), NSMakeRect(r.origin.x+10, r.origin.y+5, r.size.width-17, 16), MWFont(12, NSFontWeightSemibold), accent, NSTextAlignmentNatural);
         MWDraw(subtitle, NSMakeRect(r.origin.x+10, r.origin.y+21, r.size.width-17, 17), MWFont(12.5, NSFontWeightRegular), muted, NSTextAlignmentNatural);
@@ -1542,6 +1701,72 @@ static NSMenuItem *MWMenuAction(NSMenu *menu, NSString *title, NSString *symbol,
 @end
 
 @implementation MWTranscript
+- (MWReelPlayer *)newReelPlayer { return [[MWReelPlayer alloc] initWithFrame:NSZeroRect]; }
+
+- (void)resizeReel:(MWEntry *)entry height:(CGFloat)height {
+    NSNumber *index=_indices[entry.message[@"id"]];
+    entry.reelHeight=height;
+    entry.width=-1;
+    if (!index || _entries[index.unsignedIntegerValue]!=entry) return;
+    NSInteger row=index.integerValue;
+    NSRect previous=[_table rectOfRow:row];
+    CGFloat top=NSMinY(_table.visibleRect);
+    BOOL applying=_applying;
+    _applying=YES;
+    [entry measure:_columnWidth accent:_accent];
+    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *context) {
+        context.duration=0;
+        [self.table noteHeightOfRowsWithIndexesChanged:[NSIndexSet indexSetWithIndex:row]];
+    } completionHandler:nil];
+    if (height>0) {
+        NSRect target=NSOffsetRect(entry.preview,0,NSMinY([_table rectOfRow:row]));
+        [_table scrollRectToVisible:NSInsetRect(target,0,-6)];
+    } else if (NSMaxY(previous)<=top) {
+        // Collapsing an offscreen player must not move the current messages.
+        [self scrollToY:top+NSHeight([_table rectOfRow:row])-NSHeight(previous)];
+    }
+    MWBubbleCell *cell=[_table viewAtColumn:0 row:row makeIfNecessary:height>0];
+    if (cell.entry==entry) [cell configure:entry];
+    _applying=applying;
+}
+- (void)closeReel {
+    MWEntry *entry=_reelEntry;
+    if (!entry) return;
+    _reelEntry=nil;
+    _reelPlayer.onClose=nil;
+    [_reelPlayer stop];
+    [_reelPlayer removeFromSuperview];
+    _reelPlayer=nil;
+    [self resizeReel:entry height:0];
+}
+- (void)playReel:(MWEntry *)entry {
+    if (!entry.reelURL || _reelEntry==entry) return;
+    NSNumber *row=_indices[entry.message[@"id"]];
+    if (!row || _entries[row.unsignedIntegerValue]!=entry) return;
+    [self stopPlayback];
+    _reelEntry=entry;
+    _reelPlayer=[self newReelPlayer];
+    __weak MWTranscript *owner=self;
+    _reelPlayer.onClose=^{ [owner closeReel]; };
+    [self resizeReel:entry height:MAX(360,MIN(560,NSHeight(_table.visibleRect)-28))];
+    if (_reelPlayer.superview) [_reelPlayer playURL:entry.reelURL];
+    else [self closeReel];
+}
+// Row views are temporarily detached during resize, pagination and reload.
+// Wait for AppKit to finish binding them before deciding playback left view.
+- (void)checkReelVisibility {
+    if (!_reelPlayer) return;
+    __weak MWReelPlayer *player=_reelPlayer;
+    __weak MWTranscript *owner=self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (player && owner.reelPlayer==player && (!player.superview || NSIsEmptyRect(player.visibleRect)))
+            [owner closeReel];
+    });
+}
+- (void)viewWillMoveToWindow:(NSWindow *)window {
+    if (!window) [self closeReel];
+    [super viewWillMoveToWindow:window];
+}
 - (void)calendarDayChanged:(NSNotification *)notification {
     if (!NSThread.isMainThread) {
         dispatch_async(dispatch_get_main_queue(), ^{ [self calendarDayChanged:notification]; });
@@ -1644,6 +1869,7 @@ static NSMenuItem *MWMenuAction(NSMenu *menu, NSString *title, NSString *symbol,
 }
 - (void)dealloc {
     [NSNotificationCenter.defaultCenter removeObserver:self];
+    [_reelPlayer stop];
     [_linkQueue cancelAllOperations];
     [_timer invalidate];
     [_audio stop];
@@ -1763,6 +1989,8 @@ static NSMenuItem *MWMenuAction(NSMenu *menu, NSString *title, NSString *symbol,
     if (!rowView.numberOfColumns) return;
     MWBubbleCell *cell = [rowView viewAtColumn:0];
     [cell stopVideo];
+    if (_reelPlayer && _reelEntry==cell.entry) [self checkReelVisibility];
+    if (cell.linkPoster) [_thumbnails detach:cell.linkPoster];
     if (cell.poster) [_thumbnails detach:cell.poster];
 }
 - (BOOL)atBottom {
@@ -1816,6 +2044,17 @@ static NSMenuItem *MWMenuAction(NSMenu *menu, NSString *title, NSString *symbol,
         [_table selectRowIndexes:[NSIndexSet indexSetWithIndex:row] byExtendingSelection:NO];
     }
     [_table scrollRowToVisible:_table.selectedRow];
+}
+- (BOOL)canYieldToComposer:(NSEvent *)event {
+    NSResponder *focus=self.window.firstResponder;
+    if (focus==self || focus==_scroll || [focus isKindOfClass:MWBodyView.class]) return YES;
+    if (focus!=_table) return NO;
+    // Preserve the explicit message selection shortcuts and Space for Quick Look.
+    if (_table.selectedRow>=0 && !(event.modifierFlags & (NSEventModifierFlagOption|NSEventModifierFlagShift))) {
+        NSString *key=event.charactersIgnoringModifiers.lowercaseString;
+        if ([@[@"r",@"e",@"f",@"c",@"g",@" "] containsObject:key]) return NO;
+    }
+    return YES;
 }
 - (BOOL)hasHistoryRange { return _historyFirst>0 && _historyLast>=_historyFirst; }
 - (void)setHistoryFirst:(long long)first last:(long long)last {
@@ -2154,7 +2393,7 @@ static BOOL MWGrouped(NSDictionary *message, NSDictionary *previous, NSCalendar 
     BOOL hasMedia=NO;
     for (NSUInteger i=0;i<entries.count;i++) {
         MWEntry *entry=entries[i];
-        if (!hasMedia && entry.message[@"content"][@"media"]) hasMedia=YES;
+        if (!hasMedia && (entry.message[@"content"][@"media"] || entry.message[@"poster"])) hasMedia=YES;
         BOOL ends=i+1==entries.count || ![(MWEntry *)entries[i+1] grouped];
         if (entry.endsGroup!=ends) {
             entry.endsGroup=ends;
@@ -2164,6 +2403,10 @@ static BOOL MWGrouped(NSDictionary *message, NSDictionary *previous, NSCalendar 
     }
     _indices = indices.copy;
     _entries = entries.copy;
+    if (_reelEntry) {
+        NSNumber *row=_indices[_reelEntry.message[@"id"]];
+        if (!row || _entries[row.unsignedIntegerValue]!=_reelEntry) [self closeReel];
+    }
     if (_hasMedia && !hasMedia && !changedChat) [_thumbnails reset];
     _hasMedia=hasMedia;
     _hasPreparedWindow=NO;
@@ -2358,6 +2601,7 @@ static BOOL MWGrouped(NSDictionary *message, NSDictionary *previous, NSCalendar 
     });
 }
 - (void)didScroll:(NSNotification *)note {
+    if (_reelPlayer && !_applying) [self checkReelVisibility];
     CGFloat y=NSMinY(_scroll.contentView.bounds);
     if (!_applying && fabs(y-_lastScrollY)>.5) _scrollingDown=y>_lastScrollY;
     _lastScrollY=y;
@@ -2765,6 +3009,7 @@ static BOOL MWGrouped(NSDictionary *message, NSDictionary *previous, NSCalendar 
     }
 }
 - (void)stopPlayback {
+    [self closeReel];
     _audioTicket++;
     [self closeQuickLook];
     [_viewer close];

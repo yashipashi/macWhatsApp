@@ -30,6 +30,12 @@ static NSArray *MWThumbnailKey(NSDictionary *message, BOOL warming) {
         if (warming && [@[@"was",@"webp",@"gif"] containsObject:path.pathExtension.lowercaseString]) return nil;
         return @[@"photo",path];
     }
+    // Link thumbnails use the same bounded, embedded JPEG as media posters.
+    // A text message never authorizes a file read or a remote request.
+    if ([kind isEqual:@"text"]) {
+        if ([message[@"view_once"] boolValue] || [c[@"view_once"] boolValue]) return nil;
+        return poster.length && poster.length<=128*1024 ? @[@"poster",poster] : nil;
+    }
     if (![kind isEqual:@"video"] && ![kind isEqual:@"image"]) return nil;
     if (poster.length && poster.length<=128*1024) return @[@"poster",poster];
     return path.isAbsolutePath && [kind isEqual:@"video"] ? @[@"video",path] : nil;

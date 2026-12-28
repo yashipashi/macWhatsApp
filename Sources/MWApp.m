@@ -40,6 +40,46 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
     NSRect rect=NSMakeRect(round(x),round(y),MAX(0,round(w)),MAX(0,round(h)));
     if (!NSEqualRects(v.frame,rect)) v.frame=rect;
 }
+
+@interface MWApp (ChatKeyboard)
+- (void)focusComposerForTyping:(NSEvent *)event;
+@end
+
+// Move focus before AppKit dispatches the original key. Let the input
+// method handle composition, dead keys, undo and the first typed character.
+@interface MWChatWindow : NSWindow
+@end
+@implementation MWChatWindow
+- (void)sendEvent:(NSEvent *)event {
+    if (event.type==NSEventTypeKeyDown && !self.attachedSheet &&
+        !(event.modifierFlags & (NSEventModifierFlagCommand|NSEventModifierFlagControl|NSEventModifierFlagFunction)) &&
+        [self.delegate isKindOfClass:MWApp.class]) {
+        NSString *text=event.characters.length ? event.characters : event.charactersIgnoringModifiers;
+        if (text.length) {
+            unichar c=[text characterAtIndex:0];
+            if (c>=0x20 && c!=NSDeleteCharacter && !(c>=0xF700 && c<=0xF8FF))
+                [(MWApp *)self.delegate focusComposerForTyping:event];
+        }
+    }
+    [super sendEvent:event];
+}
+@end
+
+@implementation MWApp (ChatKeyboard)
+- (void)focusComposerForTyping:(NSEvent *)event {
+    NSResponder *focus=_window.firstResponder;
+    if (focus==_input || _locked || !_cover.hidden || !_input.editable || _input.hiddenOrHasHiddenAncestor ||
+        !_store.selection.length || ![_shownChat isEqual:_store.selection]) return;
+    // Only yield from the main chat surfaces. Search field editors, year
+    // navigation, embedded players and other tools keep their own keystrokes.
+    if (focus && focus!=_window && focus!=_table && focus!=_scroller && focus!=_root &&
+        focus!=_sidebar && focus!=_conversation && focus!=_editor &&
+        !([focus isKindOfClass:NSButton.class] && ![event.characters isEqual:@" "]) &&
+        ![_transcript canYieldToComposer:event]) return;
+    [_window makeFirstResponder:_input];
+}
+@end
+
 @implementation MWApp (Window)
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     umask(0077);
@@ -189,7 +229,7 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
     [_window makeKeyAndOrderFront:nil]; [NSApp activate]; [self read];
 }
 - (void)buildWindow {
-    _window=[[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,1110,738) styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskResizable|NSWindowStyleMaskMiniaturizable|NSWindowStyleMaskFullSizeContentView backing:NSBackingStoreBuffered defer:NO];
+    _window=[[MWChatWindow alloc] initWithContentRect:NSMakeRect(0,0,1110,738) styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskResizable|NSWindowStyleMaskMiniaturizable|NSWindowStyleMaskFullSizeContentView backing:NSBackingStoreBuffered defer:NO];
     _window.title=_demo?MWL(@"macWhatsApp   ·   Offline demo"):@"macWhatsApp";
     _window.titleVisibility=NSWindowTitleHidden;
     _window.titlebarAppearsTransparent=YES;
@@ -498,7 +538,9 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
         [pins addObject:_mutedGroupPin];
         if (selected && [_mutedGroups includes:_store.chats[selected]]) selected=MWMutedGroupsID;
     }
-    CGFloat width=NSWidth(_table.bounds), oldHeight=[_pinnedGrid heightForWidth:width];
+    // Reading table.bounds can synchronously ask for row 0's height before
+    // the pins have been restored after clearing a sidebar search.
+    CGFloat width=NSWidth(_scroller.contentView.bounds), oldHeight=[_pinnedGrid heightForWidth:width];
     [_pinnedGrid configure:pins avatars:_store.avatars selected:selected];
     if (oldHeight>0 && _table.numberOfRows && oldHeight!=[_pinnedGrid heightForWidth:width])
         [_table noteHeightOfRowsWithIndexesChanged:[NSIndexSet indexSetWithIndex:0]];
@@ -647,6 +689,9 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
     if (!_cover.hidden) { [self resetSidebarLinks]; [self resetChatSearch]; [self resetYearHistory]; [self resetMessagesSession]; return; }
     [self refreshList];
     NSString *jid=_store.selection;
+    // Even if the composer is temporarily unavailable, typing must never
+    // select a different recipient behind the user's back.
+    _table.allowsTypeSelect=!jid.length;
     BOOL changed=![_shownChat isEqual:jid] && (_shownChat || jid);
     if (changed) {
         if (!_searchAllChats || !_chatSearch.stringValue.length) [self resetChatSearch];

@@ -1,6 +1,7 @@
 // Build with the transcript sources and AppKit, AVFoundation, AVKit, QuartzCore
 // and ImageIO. No account, network, screen capture or pasteboard access.
 #import "MWTranscript.h"
+#import "MWReelPlayer.h"
 #import "MWFormatting.h"
 #import "MWFonts.h"
 #import <AVKit/AVKit.h>
@@ -646,10 +647,124 @@ static void testRetry(void) {
     puts("PASS disabled progress, Retry, Download Again and same-path thumbnail refresh");
 }
 
+// Exercise the actual row actions and lifetime without opening Instagram.
+@interface OfflinePlayer : MWReelPlayer
+@property (nonatomic, strong) NSURL *requested;
+@property (nonatomic) BOOL stopped;
+@end
+@implementation OfflinePlayer
+- (void)playURL:(NSURL *)url { _requested=url; }
+- (void)stop { _stopped=YES; }
+@end
+@interface LinkTranscript : MWTranscript
+@end
+@implementation LinkTranscript
+- (MWReelPlayer *)newReelPlayer { return [[OfflinePlayer alloc] initWithFrame:NSZeroRect]; }
+@end
+
+static void testReelCards(NSString *folder) {
+    NSRect frame=NSMakeRect(0,0,670,730);
+    NSWindow *window=[[NSWindow alloc] initWithContentRect:frame styleMask:NSWindowStyleMaskBorderless
+        backing:NSBackingStoreBuffered defer:NO];
+    MWTranscript *view=[[LinkTranscript alloc] initWithFrame:frame];
+    window.contentView=view;
+    window.appearance=[NSAppearance appearanceNamed:NSAppearanceNameAqua];
+    NSTableView *table=[view valueForKey:@"table"];
+    NSString *url=@"https://www.instagram.com/reel/Sample-1234/?utm_source=ig_web_copy_link&igsh=tracking";
+    NSString *shortURL=@"https://www.instagram.com/reel/Sample-1234/";
+    NSBitmapImageRep *pixels=[[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:80 pixelsHigh:100
+        bitsPerSample:8 samplesPerPixel:3 hasAlpha:NO isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace
+        bytesPerRow:240 bitsPerPixel:24];
+    for (NSUInteger y=0;y<100;y++) for (NSUInteger x=0;x<80;x++) {
+        unsigned char *p=pixels.bitmapData+240*y+3*x;
+        p[0]=32+x*2; p[1]=95+y; p[2]=192-x;
+    }
+    NSString *jpeg=[[pixels representationUsingType:NSBitmapImageFileTypeJPEG properties:@{}] base64EncodedStringWithOptions:0];
+    NSDictionary *bare=@{@"id":@"bare",@"timestamp":@1,@"chat":@"links",@"from_me":@YES,@"status":@"sent",
+        @"content":@{@"kind":@"text",@"text":url}};
+    NSDictionary *rich=@{@"id":@"rich",@"timestamp":@2,@"chat":@"links",@"linkedChat":@"old",@"poster":jpeg,
+        @"content":@{@"kind":@"text",@"text":[@"הנה " stringByAppendingString:shortURL],
+        @"preview":@{@"url":url,@"title":@"The evening walk on Instagram: A trip to the waterfront"}}};
+    NSDictionary *regular=@{@"id":@"news",@"timestamp":@3,@"chat":@"links",@"poster":jpeg,
+        @"content":@{@"kind":@"text",@"text":@"https://example.com/travel",
+        @"preview":@{@"url":@"https://example.com/travel",@"title":@"Travel diary",@"description":@"A train ride"}}};
+    NSArray *rows=@[bare,rich,regular];
+    [view showMessages:rows chat:@"links"];
+    snapshot(view,nil);
+    NSView *(^cell)(NSInteger)=^NSView *(NSInteger row){ return [table viewAtColumn:0 row:row makeIfNecessary:YES]; };
+    assert(![view valueForKey:@"reelPlayer"] && [cell(0) valueForKey:@"reelButton"] && [cell(1) valueForKey:@"reelButton"]);
+    assert(![cell(2) valueForKey:@"reelButton"] && [cell(2) valueForKey:@"linkPoster"]);
+    NSImageView *thumb=[cell(1) valueForKey:@"linkPoster"];
+    for (int i=0;i<100 && !thumb.image;i++) [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.01]];
+    assert(thumb.image && [[[cell(0) valueForKey:@"body"] string] isEqual:url]);
+    snapshot(view,[folder stringByAppendingPathComponent:@"link-cards.png"]);
+    CGFloat before=NSHeight([table rectOfRow:0]);
+    [[cell(0) valueForKey:@"reelButton"] performClick:nil];
+    snapshot(view,nil);
+    OfflinePlayer *player=[view valueForKey:@"reelPlayer"];
+    assert([player.requested.absoluteString isEqual:shortURL] && player.superview==cell(0));
+    assert(NSHeight([table rectOfRow:0])>before+200 && NSContainsRect(cell(0).bounds,player.frame));
+    NSMutableDictionary *receipt=bare.mutableCopy;
+    receipt[@"status"]=@"delivered";
+    [view showMessages:@[receipt.copy,rich,regular] chat:@"links"];
+    assert(!player.stopped && [view valueForKey:@"reelPlayer"]==player);
+    [window setContentSize:NSMakeSize(420,730)];
+    snapshot(view,nil);
+    assert(player.superview==cell(0) && NSWidth(player.frame)<=NSWidth(cell(0).bounds));
+    player.onClose();
+    snapshot(view,nil);
+    assert(player.stopped && !player.superview && [cell(0) valueForKey:@"reelButton"]);
+    [[cell(1) valueForKey:@"reelButton"] performClick:nil];
+    player=[view valueForKey:@"reelPlayer"];
+    assert([player.requested.absoluteString isEqual:shortURL]);
+    [view stopPlayback];
+    assert(player.stopped && !player.superview);
+    [[cell(0) valueForKey:@"reelButton"] performClick:nil];
+    player=[view valueForKey:@"reelPlayer"];
+    [view showMessages:@[rich,regular] chat:@"links"];
+    assert(player.stopped && !player.superview);
+    [[cell(0) valueForKey:@"reelButton"] performClick:nil];
+    player=[view valueForKey:@"reelPlayer"];
+    [view showMessages:@[] chat:@"other"];
+    assert(player.stopped && !player.superview);
+    NSMutableArray *longChat=[NSMutableArray arrayWithObject:bare];
+    for (int i=0;i<42;i++) {
+        [longChat addObject:@{@"id":[NSString stringWithFormat:@"f%d",i],@"timestamp":@(i+2),@"chat":@"links",
+            @"content":@{@"kind":@"text",@"text":@"Another message"}}];
+    }
+    [view showMessages:longChat chat:@"links"];
+    [view jumpToMessage:@"bare"];
+    snapshot(view,nil);
+    [[cell(0) valueForKey:@"reelButton"] performClick:nil];
+    player=[view valueForKey:@"reelPlayer"];
+    assert(player.requested && !player.stopped);
+    [view scrollToBottom];
+    [view layoutSubtreeIfNeeded];
+    for (int i=0;i<50 && !player.stopped;i++)
+        [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.01]];
+    assert(player.stopped && !player.superview && [view atBottom]);
+    NSDictionary *site=@{@"id":@"site",@"timestamp":@2,@"chat":@"links",
+        @"content":@{@"kind":@"text",@"text":@"https://example.com/#article",
+        @"preview":@{@"url":@"https://example.com",@"title":@"Example"}}};
+    [view showMessages:@[site] chat:@"links"];
+    snapshot(view,nil);
+    NSDictionary *metadata=[cell(0) valueForKeyPath:@"entry.linkPreview"];
+    assert([metadata[@"title"] isEqual:@"Example"] && [metadata[@"url"] isEqual:@"https://example.com/#article"]);
+    for (NSString *text in @[[NSString stringWithFormat:@"`%@`",url],@"https://instagram.com.example.com/reel/Bad/",@"ordinary text"]) {
+        NSMutableDictionary *message=rich.mutableCopy;
+        message[@"content"]=@{@"kind":@"text",@"text":text,@"preview":rich[@"content"][@"preview"]};
+        [view showMessages:@[message.copy] chat:@"safety"];
+        snapshot(view,nil);
+        assert(![cell(0) valueForKey:@"reelButton"] && ![cell(0) valueForKey:@"linkPoster"]);
+    }
+    puts("PASS Reel cards, ordinary links, inline play, resize, receipt, close, lock, deletion, scroll, chat switch and spoof rejection");
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         [TranscriptApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+        testReelCards(argc>1 ? @(argv[1]) : nil);
         testLookahead();
         testVideoLayout();
         testPreviewRouting();

@@ -32,6 +32,7 @@ FOUNDATION_EXPORT void MWOpenMessages(NSDictionary *message);
 - (void)scrollToBottom;
 - (void)reloadChatFonts;
 - (void)focusMessages;
+- (BOOL)canYieldToComposer:(NSEvent *)event;
 - (void)historyKey:(NSInteger)key;
 @property (nonatomic, copy, nullable) void (^yearSelection)(long long timestamp);
 @property (nonatomic, copy, nullable) void (^pageHistory)(BOOL older);

@@ -575,6 +575,57 @@ static void verifySounds(MWApp *app,MWAccount *account) {
     [self receive:@[@{@"type":@"Contacts",@"items":@[@{@"id":@"maya@example.invalid",@"full_name":@"Maya Chen"}]}] account:_active];
     puts("PASS delayed group contact names, stable unrelated messages and unchanged draft");
 }
+- (void)verifyTypingFocus {
+    // Send keys directly to the offscreen demo window. The first two letters
+    // could otherwise trigger sidebar type selection for Maya.
+    NSString *chat=_store.selection, *draft=_input.string.copy;
+    NSResponder *previous=_window.firstResponder;
+    CheckUI(chat.length && [_shownChat isEqual:chat] && _input.editable && !_table.allowsTypeSelect);
+    CheckUI(!_search.stringValue.length && !_chatSearch.stringValue.length);
+    void (^type)(NSString *,unsigned short)=^(NSString *characters,unsigned short code) {
+        NSEvent *key=[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+            modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime
+            windowNumber:self->_window.windowNumber context:nil characters:characters
+            charactersIgnoringModifiers:characters isARepeat:NO keyCode:code];
+        [self->_window sendEvent:key];
+        CheckUI([self->_store.selection isEqual:chat] && [self->_shownChat isEqual:chat]);
+    };
+    [self setComposerText:@""];
+    CheckUI([_window makeFirstResponder:_table]);
+    type(@"m",46);
+    CheckUI(_window.firstResponder==_input && [_input.string isEqual:@"m"]);
+    type(@"a",0);
+    CheckUI([_input.string isEqual:@"ma"]);
+    [_transcript focusMessages];
+    NSTableView *history=[_transcript valueForKey:@"table"];
+    CheckUI(_window.firstResponder==history);
+    type(@"ש",0);
+    CheckUI(_window.firstResponder==_input && [_input.string isEqual:@"maש"]);
+    [history deselectAll:nil];
+    for (NSSearchField *field in @[_search,_chatSearch]) {
+        CheckUI([_window makeFirstResponder:field]);
+        type(@"m",46);
+        CheckUI(field.currentEditor && _window.firstResponder==field.currentEditor);
+        CheckUI([field.stringValue isEqual:@"m"] && [_input.string isEqual:@"maש"]);
+        CheckUI([_window makeFirstResponder:_input]);
+        if (field==_search) [self filter:_filter];
+        else [self resetChatSearch];
+    }
+    [self setComposerText:@"abcd"];
+    _input.selectedRange=NSMakeRange(2,0);
+    CheckUI([_window makeFirstResponder:_table]);
+    type(@"x",7);
+    CheckUI(_window.firstResponder==_input && [_input.string isEqual:@"abxcd"]);
+    CheckUI([_window makeFirstResponder:_table]);
+    _input.editable=NO;
+    type(@"m",46);
+    CheckUI(_window.firstResponder==_table && [_input.string isEqual:@"abxcd"]);
+    _input.editable=YES;
+    [self resetComposer];
+    [self setComposerText:draft];
+    [_window makeFirstResponder:previous];
+    puts("PASS typing from sidebar and transcript preserves recipient, first key, draft caret, Hebrew text, search focus and read-only state");
+}
 - (void)verifyAllChatSearch:(dispatch_block_t)completion {
     NSString *current=_store.selection;
     NSSegmentedControl *scope=[self->_chatResults valueForKey:@"scope"];
@@ -609,6 +660,7 @@ static void verifySounds(MWApp *app,MWAccount *account) {
         verifySharedWindow(self->_active);
         [self->_root layoutSubtreeIfNeeded];
         [self exerciseBackgroundEvents];
+        [self verifyTypingFocus];
         [self->_transcript scrollToBottom];
         snapshot(self->_root,@"Chats.png");
         CheckUI(self->_table.numberOfRows>=10 && NSWidth(self->_transcript.frame)>420);
