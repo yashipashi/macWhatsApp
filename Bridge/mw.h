@@ -17,7 +17,11 @@ void mw_stop(void *account);
 bool mw_remove_account(void *account);
 unsigned char *mw_frame(void *account, bool local, size_t *width, size_t *height);
 void mw_free_frame(unsigned char *bytes, size_t width, size_t height);
+// Both decoders return 48 kHz mono floats, or NULL with count zero on
+// failure. Release with mw_free_voice using the exact returned sample count.
 float *mw_decode_voice(const char *path, size_t *count);
+// The caller retains the encoded Ogg/Opus bytes for the duration of this call.
+float *mw_decode_voice_bytes(const uint8_t *bytes, size_t length, size_t *count);
 void mw_free_voice(float *samples, size_t count);
 char *mw_copy_line(const char *json); // Release with mw_free.
 

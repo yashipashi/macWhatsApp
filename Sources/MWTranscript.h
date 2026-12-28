@@ -24,6 +24,7 @@ FOUNDATION_EXPORT void MWOpenMessages(NSDictionary *message);
 @property (nonatomic, copy, nullable) void (^visibleMessagesChanged)(void);
 @property (nonatomic, copy, nullable) void (^importHistory)(void);
 - (NSArray<NSDictionary *> *)visibleMessages;
+- (NSArray<NSDictionary *> *)messagesAround:(NSDictionary *)message radius:(NSUInteger)radius;
 /// At most eight offscreen rows, nearest first in the current direction.
 - (NSArray<NSDictionary *> *)nearbyMessages;
 - (void)jumpToMessage:(NSString *)messageID;

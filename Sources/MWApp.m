@@ -2,6 +2,8 @@
 #import "MWPhoneUSB.h"
 #import "MWLocalization.h"
 #import "MWApp.h"
+#import "MWVoiceSession.h"
+#import "MWVoiceSettings.h"
 #import "MWYearHistory.h"
 #import "MWAddressPicker.h"
 #import "MWPinnedGrid.h"
@@ -57,7 +59,11 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
         UNUserNotificationCenter.currentNotificationCenter.delegate=self;
         _locked=[Prefs boolForKey:@"LockApp"] || [Prefs stringForKey:@"LockVerifier"].length;
     }
-    if (!_demo) [self forgetSpotlight];
+    if (!_demo) {
+        [self forgetSpotlight];
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(voiceSettingsChanged:)
+            name:MWVoiceSettingsChanged object:nil];
+    }
     NSArray *uids=_demo ? @[@"demo"] : [Prefs arrayForKey:@"AccountIDs"];
     for (NSString *uid in uids) if (_demo || ([uid isKindOfClass:NSString.class] && [[NSUUID alloc] initWithUUIDString:uid])) [self add:uid];
     if (!_accounts.count) {
@@ -151,6 +157,7 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
 - (void)activate:(MWAccount *)account {
     if (!account) return;
     if (_active!=account) {
+        [_active.voiceSession cancel];
         if (_active) { [self resetSidebarLinks]; _spotPending=nil; [self forgetSpotlight]; }
         [self resetChatSearch];
         [self resetYearHistory];
@@ -290,7 +297,13 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
         if (!app || app->_locked) return @"Unknown";
         return [app->_store copyNameForSender:sender hint:hint outgoing:own];
     };
-    _transcript.action=^(NSString *name, MWRow *message, id value) { [weak action:name message:message value:value]; };
+    _transcript.action=^(NSString *name, MWRow *message, id value) {
+        MWApp *app=weak;
+        if (app && [name isEqual:@"retryVoice"]) [app->_active.voiceSession retry:message];
+        else if (app && [name isEqual:@"voiceEngine"]) [app->_active.voiceSession retryOnDevice:message useWhisper:[value boolValue]];
+        else if ([name isEqual:@"voiceLanguage"]) [app chooseVoiceLanguage:message];
+        else [app action:name message:message value:value];
+    };
     _empty=[MWPane new]; _empty.fill=_conversation.fill;
     _emptyIcon=[NSImageView imageViewWithImage:MWSymbol(@"bubble.left.and.bubble.right",@"",54)]; _emptyIcon.contentTintColor=MWAccent();
     _emptyTitle=MWLabel(MWL(@"Your messages"),21,NSFontWeightSemibold); _emptyTitle.alignment=NSTextAlignmentCenter;
@@ -667,6 +680,9 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
     [self composeLayout];
     _transcript.nameRevision=_store.nameRevision;
     NSArray *timeline=[self timelineWithHistory:[self combinedMessages:_store.messages]];
+    MWVoiceSession *voice=_active.voiceSession;
+    if (voice && [voice.owner isEqual:_store.me[@"id"]] && MWVoiceEnabled(_active.uid,voice.owner))
+        timeline=[voice decorate:timeline chats:_store.chats blocked:_active.blocked selection:jid];
     [self updateChatSearch];
     if (_sharedBrowser) [self sharedResults:nil];
     NSString *scope=[NSString stringWithFormat:@"%@/%@",_active.uid,jid];
@@ -717,6 +733,7 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
         BOOL endsLink=[t isEqual:@"AccountRemoved"] || ([t isEqual:@"Link"] &&
             [@[@"LoggedOut",@"Unlinked"] containsObject:e[@"state"]]);
         if (endsLink && a==_active && !_demo) [self spotlightEvent:e];
+        if (endsLink && !_demo) MWDisableVoice(a.uid);
         [s apply:e];
         if (!endsLink && a==_active && _spotSession) [self spotlightEvent:e];
         BOOL autoMedia=([t isEqual:@"Media"] || [t isEqual:@"Motion"] || [t isEqual:@"Link"] || [t isEqual:@"StorageStats"]) && [self mediaEvent:e account:a];
@@ -761,12 +778,13 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
             [self clearCompositionForAccount:a];
             [self clearNotificationsForAccount:a];
             BOOL cleaned=[a.engine removeAfterAcknowledgement];
+            if (!_demo && !MWForgetVoiceKey(a.uid)) cleaned=NO;
             for (NSString *suffix in @[@".NoReceipts",@".Notifications",@".Unarchive",@".Downloads",@".Devices",@".AutoMedia"])
                 [Prefs removeObjectForKey:[a.uid stringByAppendingString:suffix]];
             [_accounts removeObject:a];
             [Prefs setObject:[_accounts valueForKey:@"uid"] forKey:@"AccountIDs"];
             if (_accounts.count) [self activate:_accounts.firstObject]; else [self createAccount];
-            if (!cleaned) [self toast:MWL(@"The account was removed, but some local files or the archive key may remain.")];
+            if (!cleaned) [self toast:MWL(@"The account was removed, but some local files or Keychain items may remain.")];
             return;
         }
         if ([t isEqual:@"PinLimit"]) { a.chatPinLimit=[e[@"item"] unsignedIntegerValue]; continue; }
@@ -786,7 +804,10 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
                 clear=e[@"item"][@"id"];
             if (clear) [UNUserNotificationCenter.currentNotificationCenter removeDeliveredNotificationsWithIdentifiers:@[[a.uid stringByAppendingString:clear]]];
         }
-        if ([t hasPrefix:@"Blocklist"]) a.blocked=e[@"state"][@"ids"];
+        if ([t hasPrefix:@"Blocklist"]) {
+            a.blocked=e[@"state"][@"ids"];
+            if (a==_active && a.voiceSession) redraw=YES;
+        }
         if ([t isEqual:@"Link"] && [e[@"state"] isEqual:@"Connected"]) {
             if (a==_active && !_locked) [a.activity resume];
             [a send:@{@"type":@"SetOnline",@"value":MWBool(NSApp.active && !_locked)}];
@@ -1124,7 +1145,7 @@ static void MWPlace(NSView *v, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
     [_idleTimer invalidate]; [_updateTimer invalidate];
     if (_inputMonitor) [NSEvent removeMonitor:_inputMonitor];
     [self saveDraft]; [self cancelRecord]; [_transcript stopPlayback];
-    for (MWAccount *a in _accounts) { [a.activity hide]; [a.engine stop]; [self clearCompositionForAccount:a]; }
+    for (MWAccount *a in _accounts) { [a.voiceSession cancel]; [a.activity hide]; [a.engine stop]; [self clearCompositionForAccount:a]; }
 }
 @end
 @implementation MWApp

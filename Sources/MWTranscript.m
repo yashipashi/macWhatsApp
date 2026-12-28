@@ -151,6 +151,13 @@ static NSAttributedString *MWMessageParagraphs(NSAttributedString *formatted) {
     return result;
 }
 
+static BOOL MWLocalVoiceResult(NSDictionary *message) {
+    NSDictionary *content=message[@"content"];
+    return [message[@"voiceLocal"] boolValue] && ![message[@"apple"] boolValue] &&
+        [content[@"kind"] isEqual:@"audio"] && [content[@"voice_note"] boolValue] &&
+        ([message[@"voiceTranscript"] length] || [message[@"voiceError"] length]);
+}
+
 // NSTextView rounds ascent and descent for each line, including when a
 // fallback face supplies Hebrew or emoji. NSString's bounding rectangle can
 // undercount that by several points per paragraph. Reuse one TextKit stack
@@ -277,8 +284,34 @@ static void MWAttachmentUnavailable(NSWindow *window, NSDictionary *message) {
         NSString *text=MWMessageBody(_message);
         _sizingBody = [_message[@"apple"] boolValue] ? MWLiteralWithInk(text,ink)
             : MWFormatWithInk(text,_colored ? NSColor.whiteColor : accent,ink);
+        // Show generated text as a separate, literal paragraph, never as
+        // sender markup or an actionable link. Keep the actual caption intact.
+        NSString *transcript=_message[@"voiceTranscript"], *error=_message[@"voiceError"];
+        BOOL queued=[_message[@"voiceQueued"] boolValue];
+        if ([kind isEqual:@"audio"] && (transcript || error || queued || [_message[@"voicePending"] boolValue])) {
+            BOOL local=[_message[@"voiceLocal"] boolValue];
+            BOOL whisper=local && [_message[@"voiceWhisper"] boolValue];
+            NSString *status=transcript ? MWL(whisper ? @"Auto transcript · Whisper on device" :
+                local ? @"Auto transcript · Apple on device" : @"Auto transcript")
+                : (error ?: MWL(queued ? @"Retry queued…" : local ? @"Transcribing on this Mac…" : @"Transcribing…"));
+            NSString *locale=_message[@"voiceLocale"];
+            if (MWLocalVoiceResult(_message) && locale.length) {
+                NSString *code=[NSLocale localeWithLocaleIdentifier:locale].languageCode;
+                NSLocale *display=[NSLocale localeWithLocaleIdentifier:MWLanguage()];
+                NSString *language=code.length ? [display localizedStringForLanguageCode:code] : nil;
+                if (language.length) status=transcript ? [NSString stringWithFormat:@"%@ · %@",status,language]
+                    : [NSString stringWithFormat:@"%@ · %@\n%@",MWL(whisper ? @"Whisper on device" : @"Apple on device"),language,status];
+            }
+            NSMutableAttributedString *display=_sizingBody.mutableCopy;
+            NSString *label=[NSString stringWithFormat:@"%@%@%@",display.length?@"\n":@"",status,transcript?@"\n":@""];
+            [display appendAttributedString:[[NSAttributedString alloc] initWithString:label attributes:@{
+                NSFontAttributeName:MWFont(11.5,NSFontWeightMedium), NSForegroundColorAttributeName:NSColor.secondaryLabelColor}]];
+            if (transcript) [display appendAttributedString:MWLiteralWithInk(transcript,ink)];
+            _sizingBody=display;
+            _linked=YES;
+        }
         _body = MWMessageParagraphs(_sizingBody);
-        _linked=!MWMightContainLinks(_body.string);
+        _linked=_linked || !MWMightContainLinks(_body.string);
         _reaction = MWReactions(_message[@"reactions"]);
         if ([_message[@"apple"] boolValue]) {
             if (MWMapsURL(c)) {
@@ -288,6 +321,9 @@ static void MWAttachmentUnavailable(NSWindow *window, NSDictionary *message) {
                 _extraAction=@"openMessages";
                 _extraTitle=MWMessagesURL(_message) ? MWL(@"Open in Messages") : MWL(@"Open Messages");
             }
+        } else if (error && [kind isEqual:@"audio"]) {
+            _extraAction=@"retryVoice";
+            _extraTitle=MWL(@"Retry transcription");
         } else if ([_message[@"backupMissing"] boolValue]) {
             _extraAction=@"checkBackup";
             _extraTitle=MWL(@"Check for Attachment");
@@ -426,28 +462,7 @@ static void MWAttachmentUnavailable(NSWindow *window, NSDictionary *message) {
 
 #pragma mark - Inline media
 
-// WhatsApp voice notes are Ogg/Opus. Decode with the same bounded decoder as
-// the archive, then hand in-memory PCM to AVAudioPlayer for seeking and speed.
-static AVAudioPlayer *MWOpenAudio(NSString *path, BOOL apple) {
-    AVAudioPlayer *native = [[AVAudioPlayer alloc] initWithContentsOfURL:[NSURL fileURLWithPath:path] error:nil];
-    if (native || apple) return native;
-    float *(*decode)(const char *, size_t *) = dlsym(RTLD_DEFAULT, "mw_decode_voice");
-    void (*release)(float *, size_t) = dlsym(RTLD_DEFAULT, "mw_free_voice");
-    if (!decode || !release) return nil;
-    size_t count = 0;
-    float *samples = decode(path.fileSystemRepresentation, &count);
-    if (!samples) return nil;
-    if (count == 0 || count > 48000 * 3600) { release(samples, count); return nil; }
-    // RIFF/WAVE header in little-endian order on both supported Mac architectures.
-    const uint32_t header[] = { 0x46464952, (uint32_t)(36 + 2 * count), 0x45564157, 0x20746d66,
-        16, 0x00010001, 48000, 96000, 0x00100002, 0x61746164, (uint32_t)(2 * count) };
-    NSMutableData *wav = [NSMutableData dataWithLength:sizeof(header) + 2 * count];
-    memcpy(wav.mutableBytes, header, sizeof(header));
-    int16_t *output = (int16_t *)((uint8_t *)wav.mutableBytes + sizeof(header));
-    for (size_t i = 0; i < count; ++i) output[i] = (int16_t)(32767 * fmaxf(-1, fminf(samples[i], 1)));
-    release(samples, count);
-    return [[AVAudioPlayer alloc] initWithData:wav error:nil];
-}
+#import "MWAudioPlayback.inc"
 
 // A cheap eligibility check for layout and menus. The Messages file identity
 // is checked again when the user requests playback or a Quick Look item.
@@ -514,6 +529,7 @@ static NSString *MWPreviewPath(NSDictionary *message) {
 @property (nonatomic, copy) NSArray<MWEntry *> *entries;
 @property (nonatomic, copy) NSDictionary<NSString *, NSNumber *> *indices;
 @property (nonatomic, strong) AVAudioPlayer *audio;
+@property (nonatomic) NSUInteger audioTicket;
 @property (nonatomic, copy) NSString *audioMessage;
 @property (nonatomic, copy) NSDictionary *appleAudio;
 @property (nonatomic, strong) NSTimer *timer;
@@ -577,13 +593,15 @@ static NSString *MWPreviewPath(NSDictionary *message) {
     _play.contentTintColor = _entry.colored ? NSColor.whiteColor : _owner.accent;
     _speed.contentTintColor = _entry.colored ? NSColor.whiteColor : NSColor.labelColor;
     _play.toolTip = title;
-    _speed.title = [NSString stringWithFormat:@"%g×", self.player ? self.player.rate : _owner.voiceSpeed];
-    _speed.enabled = self.player != nil;
+    AVAudioPlayer *player = self.player;
+    _speed.title = [NSString stringWithFormat:@"%g×", player ? (player.enableRate ? player.rate : 1) : _owner.voiceSpeed];
+    _speed.enabled = player.enableRate;
     self.needsDisplay = YES;
 }
 - (void)toggle:(id)sender { [_owner toggleAudio:_entry]; }
 - (void)speed:(id)sender {
     AVAudioPlayer *p = self.player;
+    if (!p.enableRate) return;
     _owner.voiceSpeed = p.rate < 1.5 ? 1.5 : p.rate < 2 ? 2 : 1;
     [_owner notify:@"voiceSpeed" message:_entry.message value:nil];
     [self update];
@@ -981,6 +999,13 @@ static NSMenuItem *MWMenuAction(NSMenu *menu, NSString *title, NSString *symbol,
         MWMenuAction(menu, MWL(@"Copy Selected Messages"), @"doc.on.doc", @"copySelection", nil, self);
         MWMenuAction(menu, MWL(@"Copy This Message"), @"doc.on.doc", @"copy", nil, self);
     } else MWMenuAction(menu, MWL(@"Copy"), @"doc.on.doc", @"copy", nil, self);
+    if (MWLocalVoiceResult(m)) {
+        if (![m[@"voiceWhisper"] boolValue])
+            MWMenuAction(menu, MWL(@"Transcribe with Whisper"), @"waveform", @"voiceEngine", @YES, self);
+        else if (@available(macOS 26.0,*))
+            MWMenuAction(menu, MWL(@"Transcribe with Apple"), @"waveform", @"voiceEngine", @NO, self);
+        MWMenuAction(menu, MWL(@"Transcribe in Another Language…"), @"globe", @"voiceLanguage", nil, self);
+    }
     if (m[@"linkedChat"] || [m[@"apple"] boolValue]) {
         if (MWPreviewPath(m)) MWMenuAction(menu, MWL(@"Quick Look"), @"eye", @"quickLook", nil, self);
         if (_entry.extraAction && (!m[@"linkedChat"] || [_entry.extraAction isEqual:@"checkBackup"]))
@@ -2205,7 +2230,10 @@ static BOOL MWGrouped(NSDictionary *message, NSDictionary *previous, NSCalendar 
     [self scheduleWarmup];
 }
 - (void)notify:(NSString *)action message:(NSDictionary *)message value:(id)value {
-    if (message[@"linkedChat"] && !([action isEqual:@"checkBackup"] && [message[@"backupMissing"] boolValue])) return;
+    BOOL localVoice=[action isEqual:@"voiceLanguage"] || [action isEqual:@"voiceEngine"];
+    if (localVoice && !MWLocalVoiceResult(message)) return;
+    if (message[@"linkedChat"] && ![action isEqual:@"retryVoice"] && !localVoice &&
+        !([action isEqual:@"checkBackup"] && [message[@"backupMissing"] boolValue])) return;
     if ([message[@"apple"] boolValue] && ![action isEqual:@"nearTop"]) return;
     if (_action) _action(action, message, value);
 }
@@ -2216,6 +2244,17 @@ static BOOL MWGrouped(NSDictionary *message, NSDictionary *previous, NSCalendar 
     NSMutableArray *out=[NSMutableArray arrayWithCapacity:end-rows.location];
     for (NSUInteger i=rows.location;i<end;i++) [out addObject:_entries[i].message];
     return out;
+}
+// Include visible rows on both sides, independent of scroll direction.
+- (NSArray<NSDictionary *> *)messagesAround:(NSDictionary *)message radius:(NSUInteger)radius {
+    NSNumber *index=message[@"id"] ? _indices[message[@"id"]] : nil;
+    NSUInteger center=index.unsignedIntegerValue;
+    if (!index || center>=_entries.count || _entries[center].message!=message) return @[];
+    NSUInteger first=center-MIN(radius,center);
+    NSUInteger end=center+1+MIN(radius,_entries.count-center-1);
+    NSMutableArray *result=[NSMutableArray arrayWithCapacity:end-first];
+    for (NSUInteger i=first;i<end;i++) [result addObject:_entries[i].message];
+    return result;
 }
 - (NSArray<NSDictionary *> *)nearbyMessages {
     return [self messagesAheadOf:[_table rowsInRect:_table.visibleRect] limit:8];
@@ -2690,7 +2729,7 @@ static BOOL MWGrouped(NSDictionary *message, NSDictionary *previous, NSCalendar 
     float clamped = isfinite(speed) ? MIN(2,MAX(1,roundf(speed * 4) / 4)) : 1;
     if (_voiceSpeed == clamped) return;
     _voiceSpeed = clamped;
-    _audio.rate = clamped;
+    if (_audio.enableRate) _audio.rate = clamped;
     [self refreshAudio];
 }
 - (void)closeMotion:(NSNotification *)note {
@@ -2726,6 +2765,7 @@ static BOOL MWGrouped(NSDictionary *message, NSDictionary *previous, NSCalendar 
     }
 }
 - (void)stopPlayback {
+    _audioTicket++;
     [self closeQuickLook];
     [_viewer close];
     _viewer = nil;
@@ -2765,17 +2805,30 @@ static BOOL MWGrouped(NSDictionary *message, NSDictionary *previous, NSCalendar 
 - (void)toggleAudio:(MWEntry *)entry {
     NSString *mid = entry.message[@"id"];
     NSDictionary *apple=[entry.message[@"apple"] boolValue] ? entry.message[@"content"] : nil;
-    if ([_audioMessage isEqual:mid] && _audio) {
-        if (apple && !_audio.playing && !MWAppleAttachmentIsCurrent(apple)) {
+    BOOL resuming = [_audioMessage isEqual:mid];
+    NSTimeInterval position = 0;
+    if (resuming) {
+        if (!_audio) return; // Already decoding this clip.
+        if (_audio.playing) {
+            [_audio pause];
+            [self refreshAudio];
+            return;
+        }
+        if (apple && !MWAppleAttachmentIsCurrent(apple)) {
             [self stopPlayback];
             MWAttachmentUnavailable(self.window,entry.message);
             return;
         }
-        if (_audio.playing) [_audio pause]; else [_audio play];
-        [self refreshAudio];
-        return;
+        position = _audio.currentTime;
+        if ([_audio play]) {
+            [self refreshAudio];
+            return;
+        }
+        // The old output graph failed to resume. Reopen at the same position
+        // without rate processing, and don't send another played receipt.
     }
     [self stopPlayback];
+    NSUInteger ticket = _audioTicket;
     _audioMessage = mid;
     _appleAudio = apple;
     NSString *path = entry.message[@"content"][@"media"][@"path"];
@@ -2783,29 +2836,55 @@ static BOOL MWGrouped(NSDictionary *message, NSDictionary *previous, NSCalendar 
     __weak MWTranscript *weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         BOOL stale=apple && !MWAppleAttachmentIsCurrent(apple);
-        AVAudioPlayer *player = stale ? nil : MWOpenAudio(path,apple!=nil);
-        player.enableRate = YES;
-        [player prepareToPlay];
+        BOOL unreadable = NO;
+        AVAudioPlayer *player = stale ? nil : MWOpenAudio(path, &unreadable);
         dispatch_async(dispatch_get_main_queue(), ^{
             MWTranscript *owner = weakSelf;
-            if (![owner.chatID isEqual:chat] || ![owner.audioMessage isEqual:mid] || owner.appleAudio!=apple) return;
-            if (stale) {
+            if (owner.audioTicket != ticket || ![owner.chatID isEqual:chat] || ![owner.audioMessage isEqual:mid]) return;
+            NSNumber *index = owner.indices[mid];
+            NSDictionary *current = index ? owner.entries[index.unsignedIntegerValue].message : nil;
+            BOOL recording = [entry.message[@"content"][@"kind"] isEqual:@"audio"];
+            if (!current || (recording && ![current[@"content"][@"media"][@"path"] isEqual:path])) {
+                [owner stopPlayback];
+                return;
+            }
+            if (stale || (apple && (!MWAppleAttachmentIsCurrent(apple) || unreadable))) {
                 [owner stopPlayback];
                 MWAttachmentUnavailable(owner.window,entry.message);
                 return;
             }
-            if (apple || [entry.message[@"content"][@"voice_note"] boolValue]) player.rate = owner.voiceSpeed;
-            if (player && [player play]) {
-                owner.audio = player;
+            float rate = apple || [entry.message[@"content"][@"voice_note"] boolValue] ? owner.voiceSpeed : 1;
+            AVAudioPlayer *(^retry)(void) = nil;
+            if (!resuming) retry = ^{ return MWFreshAudio(player); };
+            owner.audio = MWStartAudio(player, rate, position, retry);
+            if (owner.audio) {
                 [owner refreshAudio];
-                if (!entry.own && !apple) [owner notify:@"played" message:entry.message value:nil];
-            } else if (owner.window && !owner.window.attachedSheet) {
-                NSAlert *alert = [NSAlert new];
-                alert.messageText = MWL(@"Unable to play this recording");
-                alert.informativeText = apple ? MWL(@"Try Quick Look from the message menu or open the recording in Messages.")
-                    : MWL(@"Save a copy from the message menu to play it in another app.");
-                [alert beginSheetModalForWindow:owner.window completionHandler:nil];
+                if (!resuming && !entry.own && !apple) [owner notify:@"played" message:entry.message value:nil];
+                return;
             }
+            [owner stopPlayback];
+            if (!owner.window || owner.window.attachedSheet) return;
+            NSAlert *alert = [NSAlert new];
+            BOOL download = unreadable && recording && !apple && !current[@"linkedChat"] &&
+                [current[@"chat"] length] && ![current[@"backupMissing"] boolValue] &&
+                ![current[@"view_once"] boolValue] && ![current[@"content"][@"view_once"] boolValue];
+            if (unreadable) {
+                alert.messageText = MWL(@"This recording is missing, empty or unreadable.");
+            } else if (!player) {
+                alert.messageText = MWL(@"This recording could not be decoded.");
+                if (apple) alert.informativeText = MWL(@"Try Quick Look from the message menu or open the recording in Messages.");
+            } else {
+                alert.messageText = MWL(@"Audio playback could not start.");
+                alert.informativeText = MWL(@"Check the sound output in System Settings and try again.");
+            }
+            if (download) [alert addButtonWithTitle:MWL(@"Download Again")];
+            [alert addButtonWithTitle:download ? MWL(@"Cancel") : MWL(@"OK")];
+            NSUInteger alertTicket = owner.audioTicket;
+            [alert beginSheetModalForWindow:owner.window completionHandler:^(NSModalResponse result) {
+                MWTranscript *view = weakSelf;
+                if (download && result == NSAlertFirstButtonReturn && view.audioTicket == alertTicket &&
+                    [view.chatID isEqual:chat] && view.indices[mid]) [view notify:@"download" message:current value:nil];
+            }];
         });
     });
 }

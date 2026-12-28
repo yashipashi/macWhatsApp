@@ -464,6 +464,8 @@ fn read_bounded(path: &Path, limit: u64) -> Option<Vec<u8>> {
     (!bytes.is_empty() && bytes.len() as u64 <= limit).then_some(bytes)
 }
 
+const MAX_VOICE_BYTES: usize = 64 * 1024 * 1024;
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mw_decode_voice(path: *const c_char, count: *mut usize) -> *mut f32 {
     if count.is_null() {
@@ -477,15 +479,42 @@ pub unsafe extern "C" fn mw_decode_voice(path: *const c_char, count: *mut usize)
     }
     catch_unwind(|| {
         let name = unsafe { CStr::from_ptr(path) }.to_str().ok()?;
-        let bytes = read_bounded(Path::new(name), 64 * 1024 * 1024)?;
-        let samples = crate::voice::decode(&bytes).ok()?;
+        let bytes = read_bounded(Path::new(name), MAX_VOICE_BYTES as u64)?;
+        Some(unsafe { mw_decode_voice_bytes(bytes.as_ptr(), bytes.len(), count) })
+    })
+    .ok()
+    .flatten()
+    .unwrap_or(ptr::null_mut())
+}
+
+// Transcription already has a checked snapshot of the note. Never reopen its
+// cache path, which may have been replaced or removed since the read.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mw_decode_voice_bytes(
+    bytes: *const u8,
+    length: usize,
+    count: *mut usize,
+) -> *mut f32 {
+    if count.is_null() {
+        return ptr::null_mut();
+    }
+    unsafe {
+        *count = 0;
+    }
+    if bytes.is_null() || length == 0 || length > MAX_VOICE_BYTES {
+        return ptr::null_mut();
+    }
+    catch_unwind(|| {
+        let input = unsafe { std::slice::from_raw_parts(bytes, length) };
+        let samples = crate::voice::decode(input).ok()?;
         if samples.is_empty() {
             return None;
         }
+        let samples = samples.into_boxed_slice();
         unsafe {
             *count = samples.len();
         }
-        Some(Box::into_raw(samples.into_boxed_slice()).cast::<f32>())
+        Some(Box::into_raw(samples).cast::<f32>())
     })
     .ok()
     .flatten()

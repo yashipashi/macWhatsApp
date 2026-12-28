@@ -311,6 +311,7 @@ static MWMediaQueue *MWQueueForAccount(MWAccount *account) {
 #if !MW_DEMO
     // Apple transfers are independent of WhatsApp connectivity and can be
     // requested in a historical window. Never offer prefetched or hidden rows.
+    [self scheduleTranscription];
     MWAppleHistory *history=[self appleHistory];
     __weak typeof(self) weak=self;
     __weak MWAccount *origin=account;

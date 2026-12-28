@@ -13,7 +13,9 @@ static inline BOOL MWAutoMediaEnabled(NSUserDefaults *defaults, NSString *uid) {
     return ![defaults objectForKey:key] || [defaults boolForKey:key];
 }
 
+@class MWVoiceSession;
 @interface MWAccount : NSObject
+@property MWVoiceSession *voiceSession;
 @property NSString *uid;
 @property MWStore *store;
 @property MWEngine *engine;
@@ -162,6 +164,9 @@ static inline BOOL MWAutoMediaEnabled(NSUserDefaults *defaults, NSString *uid) {
 - (BOOL)resolvingHistoryLinks;
 - (void)sharedResults:(MWRow *)event;
 - (void)render;
+- (void)scheduleTranscription;
+- (void)chooseVoiceLanguage:(MWRow *)message;
+- (void)voiceSettingsChanged:(NSNotification *)notification;
 - (void)refreshList;
 - (NSArray *)sidebarChats:(NSArray *)chats;
 - (void)resetSidebarLinks;

@@ -1,5 +1,6 @@
 #import "MWLocalization.h"
 #import "MWApp.h"
+#import "MWVoiceSession.h"
 #import "MWNotificationPolicy.h"
 #import <LocalAuthentication/LocalAuthentication.h>
 #import <QuartzCore/QuartzCore.h>
@@ -394,6 +395,7 @@
     if (_locked) return;
     [self cancelPhoneImport];
     [self saveDraft]; [self parkAttachments]; [self resetComposer]; [_transcript stopPlayback];
+    [_active.voiceSession cancel];
     _lockGeneration++;
     [_soundPreview stop]; [_advanced close]; _advanced=nil;
     if (NSApp.modalWindow) [NSApp abortModal];

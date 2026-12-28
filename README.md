@@ -2,9 +2,17 @@
 
 An Objective-C and AppKit desktop client using the Rust worker from [ZapFast 0.23.0-beta.1](https://github.com/crmne/zapfast/tree/5898fb895b849b1c32a4c70f392da42453eb0e40). The two app targets have different bundle IDs. The demo works with synthetic messages. The live client is packaged separately and requires a WhatsApp link.
 
-**0.1.3 build 31 for Apple silicon, macOS 14 or later.** macWhatsApp automatically links a contact’s previous WhatsApp numbers and Messages addresses. Review both in one place, jump across years of local history and browse shared media, files and links without a fixed item limit. Quick Look opens in a separate macOS panel. See [Feature coverage and open work](Docs/Parity.md).
+**0.1.3 build 37 for Apple silicon, macOS 14 or later.** macWhatsApp automatically links a contact’s previous WhatsApp numbers and Messages addresses. Review both in one place, jump across years of local history and browse shared media, files and links without a fixed item limit. Quick Look opens in a separate macOS panel. See [Feature coverage and open work](Docs/Parity.md).
 
-This repository contains source code. [Build the offline demo](#try-the-offline-demo) to explore the interface with sample data or [build the live client](#build-the-live-client) to link an account.
+## Install the binary preview
+
+1. On an **Apple silicon Mac running macOS 14 or later**, open [GitHub Releases](https://github.com/yashipashi/macWhatsApp/releases). Under **Assets**, choose the ZIP ending in **-arm64.zip**. The two **Source code** downloads contain the project files.
+2. Expand the ZIP in Finder. If updating, quit macWhatsApp with ⌘Q first. Drag **macWhatsApp.app** to **Applications**, replacing the old app if needed.
+3. Open the app from Applications. On your phone, open WhatsApp → **Linked Devices → Link a Device** and scan the QR code if prompted.
+
+**This preview has an ad hoc signature and has not been notarized by Apple.** macOS may block it. See [Apple’s guidance on opening downloaded apps](https://support.apple.com/en-us/102445). If macOS reports damage or malware, stop. If you prefer to build locally, [build the live client](#build-the-live-client) or [try the offline demo](#try-the-offline-demo) with sample conversations.
+
+The ZIP includes the multilingual Whisper model. No Homebrew installation or API key is needed for local transcription. Choose **Settings → Data → Automatic Transcription…** to enable it. Apple Speech requires macOS 26 or later. The portable build can import a Finder backup. Direct USB transfer requires a [local build](#build-the-live-client) with the optional USB dependencies.
 
 ## Update an existing installation
 
@@ -60,6 +68,28 @@ To separate a chat, uncheck it in **Link Histories** and save. This choice appli
 Choose **Edit → Find in All Chats** (⌥⌘F) or switch from **This Chat** to **All Chats** in the search results. This searches the active account’s accessible conversations, including archived chats, muted groups, former WhatsApp numbers and linked one-to-one Messages histories. Each result identifies its chat. Locked chats, view-once items and unrelated Messages threads stay out of the search. Spotlight can stay off.
 
 The document reader supports selectable text in PDFs, plain text, RTF, DOCX, XLSX, PPTX and OpenDocument files. It skips unavailable, protected or unsupported documents, files larger than 64 MiB and oversized XML data. It does not perform OCR or request downloads. The search runs locally and does not save extracted text in a separate database.
+
+## Voice playback and transcription
+
+Voice notes play locally. If playback fails with speed control enabled, the player tries again at normal speed. A missing file, an unsupported recording and an output failure each have a separate notice.
+
+**Settings → Data → Automatic Transcription…** controls transcription for the current linked account. It starts off. When enabled, the app processes one downloaded WhatsApp voice note at a time as notes become visible in the focused chat, including linked WhatsApp histories.
+
+- **OpenAI with Apple fallback** tries OpenAI first. If the request fails or the saved key is inaccessible, Apple Speech tries the same note on this Mac. If OpenAI reports exhausted credit or an enforced limit, the app pauses automatic uploads for the session and continues locally. A temporary rate limit also leaves local processing available. This is the default for existing OpenAI users on macOS 26 or later.
+- **Apple (on device)** uses the built-in Whisper model for language detection and Apple Speech for transcription on macOS 26 or later. Select **Let macOS download Apple speech models as needed** to allow Apple to install a missing language. Support depends on the hardware and language.
+- **Whisper (on device)** transcribes locally on macOS 14 or later. The app includes multilingual Whisper Small. To use a different trusted multilingual whisper.cpp model for transcription, choose **Whisper model → Choose Model…** and select a compatible GGML .bin file. Select **Automatic** to use the built-in model again. Language detection always uses the built-in model, even if a custom model is selected.
+- Both local modes keep audio and chat text on the Mac. Neither needs an API key.
+- **OpenAI only** also works on macOS 14 and 15. Both OpenAI modes use [OpenAI’s transcription API](https://developers.openai.com/api/docs/guides/speech-to-text) with `gpt-transcribe`. A request contains audio with a generic filename and excludes chat text, contact names and file paths. API charges apply. Your key stays in the login Keychain. **Forget Key** turns off transcription and removes the saved key.
+
+Only Ogg/Opus voice notes up to 25 MB in the account’s media cache are eligible. Apple Messages, ordinary audio attachments, imports without the voice-note flag, view-once media, blocked senders and chats marked locked, archived or disappearing are skipped. The transcript appears below the player without marking the recording as played. Local results are labeled. Transcripts stay in memory for this session. Quitting, turning off transcription, switching modes or replacing the key clears them. Viewing a recording again may incur another charge.
+
+Local transcription starts with Whisper’s language probabilities for up to the first 30 seconds. The score assigns 60% to the audio, 17% to a strong language match in nearby texts or captions and 3% to the fallback language. Apple mode can add up to 20% from Apple recognition confidence when the leading languages are close. It checks up to three languages on the first 15 seconds, using installed models for comparisons. Whisper mode works independently of Apple Speech. In groups, only the speaker’s messages contribute to the language hint.
+
+If the highest Whisper probability is below 20%, the app relies on context and the fallback language. Apple can also try installed languages from the Mac’s preferences. These scores are estimates, and short or multilingual notes can still be misidentified. Each local result shows the engine and language used.
+
+Right-click a local result to try **Transcribe with Whisper** or **Transcribe with Apple** for that recording. Choose **Transcribe in Another Language…** to override automatic language detection. These choices stay local and leave the account default unchanged.
+
+**Retry transcription** retries one failed note. OpenAI requests respect the server’s wait time. Check [API billing](https://platform.openai.com/account/billing/overview) and applicable limits before retrying an exhausted account. Changing the Apple language or model download setting retries local failures without another upload. Turning off transcription cancels pending work. It cannot recall audio already sent.
 
 ## Spotlight
 
@@ -161,13 +191,17 @@ The live build produces **build/macWhatsApp.app**. Quit the demo if it is open, 
 
 The demo and the explicit live preview are ad hoc signed for development. Normal builds use the local signing configuration below. If macOS prevents a downloaded app from opening, use the source build instructions below. No security settings need to be changed.
 
+For a live test build on a Mac without the USB dependencies, run `make portable-test-app` after setting up the build tools. The app in `build/PortableTest-0.1.3-37/` uses only system libraries, imports Finder backups, and uses the preview's in-process Keychain path. It shares the normal account directory. Quit other copies first. The test build omits direct USB scanning and the separate archive reader. It may prompt for Keychain access when updated.
+
+The test build and locally signed builds are for development. Neither is an Apple-notarized release. Before distributing an app, check every nested executable for external libraries, sign with Developer ID and a secure timestamp, notarize, staple the ticket, then test a fresh download on another Mac. See [Apple’s distribution guidance](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution).
+
 ![AppKit window with a synthetic group chat, a poll and a reply](Docs/Chats.png)
 
 ## Local development signatures
 
 The hardened app links Rust statically. Signed builds use a separate hardened **MWArchiveReader** for opening existing encrypted archives. Both processes check each other’s signing certificate and identifier. The service has its own version and only reads one fixed Keychain service. The signing step caches the verified signed reader separately from the app version. Build 13 sets the [XPC login session option](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingXPCServices.html) so the reader can use the login Keychain. Before and after moving the signed preview, the script checks that the app and reader report the same security session. This test never requests the archive key. The first real launch still needs to verify access.
 
-macOS may ask for initial approval for **MWArchiveReader**, and again if the reader or certificate changes. Only approve a request for the expected component when opening a build you trust. Never put a password in a terminal command or chat. The local certificate alone was insufficient to prevent repeated prompts from the changing app executable. A self-signed build can have no Apple Team ID. Keychain can then distinguish builds by their executable hashes. To inspect a signed copy without opening the archive, run `bash Bridge/signing.sh report build/Signed-0.1.3-31/macWhatsApp.app`.
+macOS may ask for initial approval for **MWArchiveReader**, and again if the reader or certificate changes. Only approve a request for the expected component when opening a build you trust. Never put a password in a terminal command or chat. The local certificate alone was insufficient to prevent repeated prompts from the changing app executable. A self-signed build can have no Apple Team ID. Keychain can then distinguish builds by their executable hashes. To inspect a signed copy without opening the archive, run `bash Bridge/signing.sh report build/Signed-0.1.3-37/macWhatsApp.app`.
 
 For successive builds, prefer a consistent Apple Development or Developer ID Application identity if one is available. In your Mac’s Terminal, `security find-identity -v -p codesigning` lists usable identities. Choose the appropriate public certificate fingerprint for `MW_SIGN_IDENTITY` below. Changing signers can require approval again. Keep the archive entry and its access controls intact.
 
@@ -175,15 +209,15 @@ To use an existing local code signing identity named **macWhatsApp Local Develop
 
 For subsequent builds on this Mac, quit the app and double-click **Build.command**. It checks the configured certificate before building, verifies the app and its bundled components, then launches the app. A missing or unusable pinned identity stops the build. A fresh checkout without a pin uses an ad hoc signature with a warning. The build scripts leave the archive key and its access permissions alone.
 
-Use `make preview verify-preview` only for an explicit ad hoc build in `build/Preview-0.1.3-31/`. This keeps the normal signing configuration and bundle separate. The preview uses the same account and settings as the regular app. Quit the other copy first. The Keychain prompt can recur on every ad hoc build.
+Use `make preview verify-preview` only for an explicit ad hoc build in `build/Preview-0.1.3-37/`. This keeps the normal signing configuration and bundle separate. The preview uses the same account and settings as the regular app. Quit the other copy first. The Keychain prompt can recur on every ad hoc build.
 
-If the local build environment cannot use the login Keychain, open **SignPreview.command** in Finder after the preview checks pass. It verifies the preview, tests the configured identity on two different executables, then signs a separate copy in `build/Signed-0.1.3-31/`. Running it again verifies and reveals that same signed copy even if the preview was removed. Use a new build number for changed code. Quit the previous app before opening the signed copy. Subsequent normal builds need the same certificate. Never enter your Keychain password in a script or chat.
+If the local build environment cannot use the login Keychain, open **SignPreview.command** in Finder after the preview checks pass. It verifies the preview, tests the configured identity on two different executables, then signs a separate copy in `build/Signed-0.1.3-37/`. Running it again verifies and reveals that same signed copy even if the preview was removed. Use a new build number for changed code. Quit the previous app before opening the signed copy. Subsequent normal builds need the same certificate. Never enter your Keychain password in a script or chat.
 
 ## Try the offline demo
 
 The offline demo runs on an Apple silicon Mac with macOS 14 or later. It is an ad hoc signed development build with synthetic conversations and no WhatsApp worker or credentials. The chat history resets when you quit. Appearance preferences can persist.
 
-To build the demo from the included source on your Mac, use Xcode with its command-line tools and Python 3 for the language resources. In Terminal, change to the directory that contains this README and run
+To build the demo from the included source on your Mac, use Xcode 26 or newer with its command-line tools and Python 3 for the language resources. In Terminal, change to the directory that contains this README and run
 
 ```sh
 make demo
@@ -227,7 +261,9 @@ Try voting in **Weekend Hikes** or searching for **coffee**. Use a message’s e
 
 ## Build the live client
 
-Use macOS 14 or newer with Xcode, Python 3, Git, [rustup](https://rustup.rs/), CMake, Perl and access to GitHub and crates.io. The upstream toolchain file pins Rust 1.100.1. The first build also compiles native dependencies including the bundled OpenSSL. The pinned upstream source is included. Its external dependencies must be available to Cargo.
+Use a Mac with Xcode 26 or newer, Python 3, Git, [rustup](https://rustup.rs/), CMake, Perl and access to GitHub, Hugging Face and crates.io. The upstream toolchain file pins Rust 1.100.1. The first build also compiles native dependencies including the bundled OpenSSL. The pinned upstream source is included. Its external dependencies must be available to Cargo.
+
+The first build downloads [whisper.cpp](https://github.com/ggml-org/whisper.cpp) and the [multilingual Small model](https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-small.bin). The build script verifies pinned SHA-256 checksums, links the engine statically and packages the model (about 465 MiB) and licenses in the app. Run `make whisper-test` to check the model against the public English speech fixture.
 
 Run `make fetch` to download the locked dependencies for this Mac before compiling. The live build commands resolve Cargo and rustc together. They reuse the workspace cache at `../work/cargo` when already populated, respecting an explicit `CARGO_HOME`.
 
@@ -238,7 +274,7 @@ make check-live
 open build/macWhatsApp.app
 ```
 
-`make check-live` runs the bridge tests against the actual ZapFast crate before making and verifying the release app. To stage a separate bundle under `build/Update-0.1.3-31/`, run `MW_STAGE_UPDATE=1 make app verify-live`. `make app` builds just the live target. A dependency failure stops the build. The scripts never silently substitute the demo. To exercise the finished binary without connecting, use `open -n build/macWhatsApp.app --args --demo` when no live instance is running.
+`make check-live` runs the bridge tests against the actual ZapFast crate before making and verifying the release app. To stage a separate bundle under `build/Update-0.1.3-37/`, run `MW_STAGE_UPDATE=1 make app verify-live`. `make app` builds just the live target. A dependency failure stops the build. The scripts never silently substitute the demo. To exercise the finished binary without connecting, use `open -n build/macWhatsApp.app --args --demo` when no live instance is running.
 
 **Before linking**, read [ZapFast’s account safety notice](https://zapfast.rocks/what-is-zapfast/#account-safety). This client is unofficial and unaffiliated with WhatsApp or Meta. Using an unofficial client can put the account at risk of restriction. To link, open WhatsApp on your phone, choose **Linked Devices → Link a Device** and scan the QR code in the live window. The phone-number option displays a pairing code. Keep both codes private. The demo cannot be linked.
 
@@ -255,6 +291,8 @@ open build/macWhatsApp.app
 - Unlinking can clear local history. Removing an account requests deletion of its local state and cache after the worker acknowledges removal. Copies outside the cache can remain. Check the linked-device list on your phone to confirm revocation.
 
 ## Tests and performance
+
+Run `make voice-test` for the offline consent, Keychain, file, queue and request tests. The live runtime checks also exercise player creation, simulated output failures and inline transcription using synthetic fixtures.
 
 Run `make phone-test` for the synthetic USB, encrypted and plain backup, chat parser, import and AppKit confirmation checks. The archive merge and rollback tests run in `make check-live`.
 

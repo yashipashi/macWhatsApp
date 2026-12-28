@@ -1,6 +1,9 @@
 #import "MWApp.h"
 #import "MWFonts.h"
 #import "MWLocalization.h"
+#import "MWVoiceSettings.h"
+#import "MWAppleSpeech.h"
+#import "MWWhisper.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <ServiceManagement/ServiceManagement.h>
 
@@ -9,6 +12,8 @@
 @property BOOL requestingPrivacy;
 @property NSPopUpButton *theme;
 @property NSTextField *profileName, *about, *notice, *location;
+@property NSTextField *voiceStatus;
+@property (weak) NSSecureTextField *voiceKeyField;
 @property NSSecureTextField *proxy;
 @property NSButton *login,*lockOnLaunch;
 @property (weak) MWApp *owner;
@@ -71,6 +76,174 @@ static NSPopUpButton *popup(NSView *v,NSString *caption,NSArray *options,CGFloat
     put(v,p,201,y,284,29);
     return p;
 }
+
+@interface MWVoiceForm : NSView
+@property NSButton *enableButton, *downloadButton;
+@property NSPopUpButton *mode, *language, *model;
+@property (copy) NSString *modelPath;
+@property (copy) NSArray<NSString *> *appleLocales;
+@property NSTextField *modelLabel, *modelStatus, *downloadHelp;
+@property NSSecureTextField *keyField;
+@property NSTextField *explanation, *keyLabel, *languageLabel;
+@end
+
+@implementation MWVoiceForm
+- (void)updateLanguageOptions {
+    NSString *current=_language.selectedItem.representedObject;
+    NSArray *locales=_mode.selectedTag==MWVoiceWhisperOnly ? MWWhisperLanguages() : _appleLocales;
+    NSLocale *display=[NSLocale localeWithLocaleIdentifier:MWLanguage()];
+    NSMutableDictionary *options=[NSMutableDictionary dictionary];
+    for (NSString *value in [locales ?: @[] arrayByAddingObject:current]) {
+        NSString *code=[value stringByReplacingOccurrencesOfString:@"_" withString:@"-"];
+        options[code]=[display localizedStringForLocaleIdentifier:code] ?: code;
+    }
+    [_language removeAllItems];
+    for (NSString *code in [options keysSortedByValueUsingSelector:@selector(localizedStandardCompare:)])
+        [_language.menu addItemWithTitle:options[code] action:NULL keyEquivalent:@""].representedObject=code;
+    [_language selectItemAtIndex:[_language indexOfItemWithRepresentedObject:current]];
+    _language.enabled=_mode.selectedTag!=MWVoiceOpenAIOnly && _language.numberOfItems>1;
+}
+- (void)updateModel {
+    BOOL whisper=_mode.selectedTag==MWVoiceWhisperOnly, cloudOnly=_mode.selectedTag==MWVoiceOpenAIOnly;
+    NSString *automatic=MWWhisperResolvedModel(nil);
+    NSString *title=automatic ? [NSString stringWithFormat:@"%@ · %@",MWL(@"Automatic"),automatic.lastPathComponent] : MWL(@"Automatic");
+    [_model removeAllItems];
+    [_model addItemWithTitle:title];
+    if (whisper && _modelPath.length) [_model addItemWithTitle:_modelPath.lastPathComponent];
+    [_model.menu addItem:NSMenuItem.separatorItem];
+    [_model.menu addItemWithTitle:MWL(@"Choose Model…") action:NULL keyEquivalent:@""].tag=1;
+    [_model selectItemAtIndex:whisper && _modelPath.length ? 1 : 0];
+    _model.toolTip=whisper && _modelPath.length ? _modelPath : automatic;
+    _model.enabled=whisper;
+    _modelLabel.textColor=cloudOnly ? NSColor.disabledControlTextColor : NSColor.labelColor;
+    _modelStatus.hidden=cloudOnly;
+    if (!MWWhisperInstalled())
+        _modelStatus.stringValue=MWL(@"Whisper is unavailable in this build.");
+    else if (!automatic)
+        _modelStatus.stringValue=MWL(@"The built-in multilingual Whisper model is unavailable.");
+    else if (whisper && _modelPath.length && !MWWhisperResolvedModel(_modelPath))
+        _modelStatus.stringValue=MWL(@"The selected model is unavailable. Choose another model or Automatic.");
+    else if (whisper && _modelPath.length)
+        _modelStatus.stringValue=MWL(@"The built-in model detects the language. Your model transcribes the audio.");
+    else
+        _modelStatus.stringValue=MWL(@"Whisper detects the spoken language on this Mac.");
+}
+- (void)modelChanged:(NSPopUpButton *)sender {
+    if (sender.selectedTag!=1) {
+        if (!sender.indexOfSelectedItem) _modelPath=nil;
+        [self updateModel];
+        return;
+    }
+    [self updateModel];
+    NSOpenPanel *panel=NSOpenPanel.openPanel;
+    panel.allowedContentTypes=@[[UTType typeWithFilenameExtension:@"bin"]];
+    panel.message=MWL(@"Choose a trusted whisper.cpp model such as ggml-small.bin for local transcription.");
+    panel.prompt=MWL(@"Use Model");
+    [panel beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse result) {
+        if (result!=NSModalResponseOK || !self.window.visible) return;
+        if (!panel.URL.isFileURL || !MWWhisperResolvedModel(panel.URL.path)) {
+            self.modelStatus.stringValue=MWL(@"Choose a readable whisper.cpp model with a .bin extension.");
+            return;
+        }
+        self.modelPath=panel.URL.path;
+        [self updateModel];
+    }];
+}
+- (void)modeChanged:(id)sender {
+    MWVoiceMode mode=_mode.selectedTag;
+    BOOL cloud=MWVoiceModeUsesCloud(mode), apple=MWVoiceModeUsesApple(mode);
+    _keyField.enabled=cloud;
+    _keyLabel.textColor=cloud ? NSColor.labelColor : NSColor.disabledControlTextColor;
+    _languageLabel.textColor=mode==MWVoiceOpenAIOnly ? NSColor.disabledControlTextColor : NSColor.labelColor;
+    _downloadButton.enabled=apple;
+    _downloadHelp.textColor=apple ? NSColor.secondaryLabelColor : NSColor.disabledControlTextColor;
+    if (mode==MWVoiceWhisperOnly)
+        _explanation.stringValue=MWL(@"Whisper transcribes on this Mac. Audio and nearby chat text stay on your device. No API key is needed.");
+    else if (mode==MWVoiceAppleOnly)
+        _explanation.stringValue=MWL(@"Apple transcribes on this Mac. Audio and nearby chat text stay on your device. No API key is needed.");
+    else if (apple)
+        _explanation.stringValue=MWL(@"OpenAI receives audio first. API charges may recur after restart. If it fails, Apple transcribes on this Mac.");
+    else
+        _explanation.stringValue=MWL(@"Each note goes to OpenAI. API charges may apply again if you view a note after quitting the app.");
+    [self updateLanguageOptions];
+    [self updateModel];
+}
+- (instancetype)initWithUID:(NSString *)uid linkedID:(NSString *)linkedID {
+    if (!(self=[super initWithFrame:NSMakeRect(0,0,410,300)])) return nil;
+    _enableButton=[NSButton checkboxWithTitle:MWL(@"Transcribe voice notes for this account") target:nil action:NULL];
+    _enableButton.state=MWVoiceEnabled(uid,linkedID) ? NSControlStateValueOn : NSControlStateValueOff;
+    put(self,_enableButton,0,276,410,24);
+    put(self,MWLabel(MWL(@"Transcription"),13,NSFontWeightRegular),0,245,123,21);
+    _mode=[[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    _mode.accessibilityLabel=MWL(@"Transcription");
+    if (@available(macOS 26.0,*)) {
+        [_mode.menu addItemWithTitle:MWL(@"OpenAI with Apple fallback") action:NULL keyEquivalent:@""].tag=MWVoiceOpenAIThenApple;
+        [_mode.menu addItemWithTitle:MWL(@"Apple (on device)") action:NULL keyEquivalent:@""].tag=MWVoiceAppleOnly;
+    }
+    [_mode.menu addItemWithTitle:MWL(@"Whisper (on device)") action:NULL keyEquivalent:@""].tag=MWVoiceWhisperOnly;
+    [_mode.menu addItemWithTitle:MWL(@"OpenAI only") action:NULL keyEquivalent:@""].tag=MWVoiceOpenAIOnly;
+    [_mode selectItemWithTag:MWVoiceModeForAccount(uid,linkedID)];
+    _mode.enabled=_mode.numberOfItems>1;
+    _mode.target=self;
+    _mode.action=@selector(modeChanged:);
+    put(self,_mode,126,242,284,28);
+    _explanation=[NSTextField wrappingLabelWithString:@""];
+    _explanation.font=[NSFont systemFontOfSize:12];
+    _explanation.textColor=NSColor.secondaryLabelColor;
+    put(self,_explanation,0,190,410,48);
+    _keyLabel=MWLabel(MWL(@"OpenAI API key"),13,NSFontWeightRegular);
+    put(self,_keyLabel,0,164,123,21);
+    _keyField=[NSSecureTextField new];
+    _keyField.placeholderString=MWVoiceHasSavedKey(uid,linkedID) ?
+        MWL(@"Leave blank to use the saved key") : MWL(@"Enter a key to save in Keychain");
+    _keyField.accessibilityLabel=_keyLabel.stringValue;
+    put(self,_keyField,128,161,280,27);
+    _keyField.baseWritingDirection=NSWritingDirectionLeftToRight;
+    _languageLabel=MWLabel(MWL(@"Fallback language"),13,NSFontWeightRegular);
+    put(self,_languageLabel,0,129,123,21);
+    _language=[[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    _language.accessibilityLabel=_languageLabel.stringValue;
+    put(self,_language,126,126,284,28);
+    NSString *current=[MWVoiceLocale(uid,linkedID) stringByReplacingOccurrencesOfString:@"_" withString:@"-"];
+    [_language.menu addItemWithTitle:current action:NULL keyEquivalent:@""].representedObject=current;
+    [_language selectItemAtIndex:0];
+    _modelLabel=MWLabel(MWL(@"Whisper model"),13,NSFontWeightRegular);
+    put(self,_modelLabel,0,94,123,21);
+    _modelPath=MWVoiceWhisperModel(uid,linkedID);
+    _model=[[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    _model.accessibilityLabel=_modelLabel.stringValue;
+    _model.target=self;
+    _model.action=@selector(modelChanged:);
+    put(self,_model,126,91,284,28);
+    _modelStatus=[NSTextField wrappingLabelWithString:@""];
+    _modelStatus.font=[NSFont systemFontOfSize:12];
+    _modelStatus.textColor=NSColor.secondaryLabelColor;
+    put(self,_modelStatus,0,55,410,33);
+    if (@available(macOS 26.0,*)) {
+        _downloadButton=[NSButton checkboxWithTitle:MWL(@"Let macOS download Apple speech models as needed") target:nil action:NULL];
+        _downloadButton.state=MWVoiceAllowsModelDownload(uid,linkedID) ? NSControlStateValueOn : NSControlStateValueOff;
+        put(self,_downloadButton,0,30,410,24);
+        _downloadHelp=MWLabel(MWL(@"Leave this off to use only Apple models installed on this Mac."),12,NSFontWeightRegular);
+        put(self,_downloadHelp,0,7,410,21);
+        __weak typeof(self) weak=self;
+        [MWAppleSpeech locales:^(NSArray<NSString *> *identifiers) {
+            MWVoiceForm *form=weak;
+            if (!form) return;
+            if (!identifiers.count)
+                form.downloadHelp.stringValue=MWL(@"Apple Speech is unavailable on this Mac. Try again later.");
+            form.appleLocales=identifiers;
+            if (MWVoiceModeUsesApple(form.mode.selectedTag)) [form updateLanguageOptions];
+        }];
+    } else {
+        NSTextField *help=MWLabel(MWL(@"Apple transcription requires macOS 26 or later."),12,NSFontWeightRegular);
+        help.textColor=NSColor.secondaryLabelColor;
+        put(self,help,0,30,410,21);
+    }
+    [self modeChanged:nil];
+    return self;
+}
+@end
+
 static NSArray *colors(BOOL canvas) {
     return canvas ? @[@0,@0xE6F2EB,@0xF6F0E6,@0xE8EEF8,@0x252B32,@0x142A27] :
                     @[@0,@0x007A62,@0x2563C8,@0x8152BD,@0xC74368,@0xA85C13];
@@ -217,6 +390,12 @@ static CGFloat fontRowCenter(NSUInteger row) { return 262-76*row; }
 // Locking the app or switching accounts hides Settings without closing it.
 - (void)orderOut:(id)sender {
     [self endFontSelection];
+    if (self.attachedSheet && self.attachedSheet==_voiceKeyField.window) {
+        _voiceKeyField.stringValue=@"";
+        NSWindow *panel=self.attachedSheet.attachedSheet;
+        if (panel) [self.attachedSheet endSheet:panel returnCode:NSModalResponseCancel];
+        [self endSheet:self.attachedSheet returnCode:NSModalResponseCancel];
+    }
     [super orderOut:sender];
 }
 - (void)tabView:(NSTabView *)tabs didSelectTabViewItem:(NSTabViewItem *)item {
@@ -389,18 +568,24 @@ static CGFloat fontRowCenter(NSUInteger row) { return 262-76*row; }
     NSView *data=tab(pages,@"Data");
     title(data,@"History and media",304);
     action(data,@"Import from iPhone…",self,@selector(importPhone:),265,301,219).enabled=!_demo && !_phoneImport && [_store.me[@"id"] hasSuffix:@"@s.whatsapp.net"];
-    put(data,MWLabel(MWL(@"Import older chats over USB or from a Finder backup."),12,NSFontWeightRegular),20,271,472,23);
+    put(data,MWLabel(MWL(@"Import older chats over USB or from a Finder backup."),12,NSFontWeightRegular),20,277,472,23);
     NSButton *automatic=check(data,@"Automatically download media up to 64 MiB",@"AutoMedia",
-                              MWAutoMediaEnabled(Prefs, _active.uid),self,244);
+                              MWAutoMediaEnabled(Prefs, _active.uid),self,251);
     automatic.enabled=!_demo;
     automatic.toolTip=MWL(@"Downloads visible WhatsApp media and requests individual visible attachments from Messages on this Mac. WhatsApp may also fetch one nearby item up to 5 MiB. Visible stickers can load even when this is off.");
-    action(data,@"Check storage",self,@selector(checkStorage:),16,204,191).enabled=!_demo;
-    action(data,@"Clear media cache…",self,@selector(clearCache:),216,204,210).enabled=!_demo;
-    check(data,@"Keep chats archived when new messages arrive",@"KeepArchived",![Prefs boolForKey:[_active.uid stringByAppendingString:@".Unarchive"]],self,171).enabled=!_demo;
-    title(data,@"New attachments",138);
-    NSButton *folder=action(data,@"Choose folder…",self,@selector(downloads:),16,94,191);
+    action(data,@"Check storage",self,@selector(checkStorage:),16,216,191).enabled=!_demo;
+    action(data,@"Clear media cache…",self,@selector(clearCache:),216,216,210).enabled=!_demo;
+    check(data,@"Keep chats archived when new messages arrive",@"KeepArchived",![Prefs boolForKey:[_active.uid stringByAppendingString:@".Unarchive"]],self,190).enabled=!_demo;
+    if (!_demo && !_active.demo) {
+        action(data,@"Automatic Transcription…",self,@selector(voiceSettings:),16,152,244).enabled=[_store.me[@"id"] length]>0;
+        w.voiceStatus=MWLabel(MWVoiceEnabled(_active.uid,_store.me[@"id"]) ? MWL(@"On") : MWL(@"Off"),12,NSFontWeightRegular);
+        w.voiceStatus.textColor=NSColor.secondaryLabelColor;
+        put(data,w.voiceStatus,267,157,220,21);
+    }
+    title(data,@"New attachments",122);
+    NSButton *folder=action(data,@"Choose folder…",self,@selector(downloads:),16,85,191);
     folder.enabled=!_demo;
-    NSButton *reset=action(data,@"Use app cache",self,@selector(downloads:),216,94,210); reset.tag=1; reset.enabled=!_demo;
+    NSButton *reset=action(data,@"Use app cache",self,@selector(downloads:),216,85,210); reset.tag=1; reset.enabled=!_demo;
     hint(data,@"Files saved outside the app cache can be read by other apps. Removing an account leaves those files on this Mac.",36);
     NSString *current=[Prefs stringForKey:[_active.uid stringByAppendingString:@".Downloads"]];
     NSTextField *location=MWLabel(current ?: MWL(@"App cache"),12,NSFontWeightMedium);
@@ -426,6 +611,51 @@ static CGFloat fontRowCenter(NSUInteger row) { return 262-76*row; }
     MWSettingsWindow *w=(id)_preferences;
     w.notice.stringValue=MWL(text);
     w.notice.toolTip=w.notice.stringValue;
+}
+- (void)voiceSettings:(NSButton *)sender {
+    MWAccount *account=_active;
+    NSString *linkedID=_store.me[@"id"];
+    MWSettingsWindow *window=(id)_preferences;
+    if (_locked || _demo || account.demo || !linkedID.length || sender.window!=window || window.attachedSheet) return;
+    BOOL saved=MWVoiceHasSavedKey(account.uid,linkedID);
+    NSAlert *alert=[NSAlert new];
+    alert.messageText=MWL(@"Automatic Transcription");
+    alert.informativeText=MWL(@"Transcribe downloaded WhatsApp voice notes as they appear in your chats. Transcripts stay in memory until you quit.");
+    [alert addButtonWithTitle:MWL(@"Save")];
+    [alert addButtonWithTitle:MWL(@"Cancel")];
+    if (saved) [alert addButtonWithTitle:MWL(@"Forget Key")].hasDestructiveAction=YES;
+    MWVoiceForm *form=[[MWVoiceForm alloc] initWithUID:account.uid linkedID:linkedID];
+    NSSecureTextField *field=form.keyField;
+    alert.accessoryView=form;
+    alert.window.restorable=NO;
+    alert.window.initialFirstResponder=field.enabled && !saved ? (NSView *)field : form.mode;
+    window.voiceKeyField=field;
+    [alert beginSheetModalForWindow:window completionHandler:^(NSModalResponse response) {
+        MWVoiceMode mode=form.mode.selectedTag;
+        NSString *key=response==NSAlertFirstButtonReturn && MWVoiceModeUsesCloud(mode) ? field.stringValue : nil;
+        field.stringValue=@"";
+        window.voiceKeyField=nil;
+        if (self->_locked || self->_active!=account || self->_preferences!=window ||
+            ![self->_store.me[@"id"] isEqual:linkedID]) return;
+        BOOL on=form.enableButton.state==NSControlStateValueOn;
+        NSString *notice;
+        if (response==NSAlertThirdButtonReturn) {
+            notice=MWForgetVoiceKey(account.uid) ? @"Transcription is off. The API key was removed." :
+                @"Transcription is off. Keychain could not remove the API key.";
+        } else if (response==NSAlertFirstButtonReturn) {
+            if (on && MWVoiceModeUsesCloud(mode) && !saved && ![key stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length)
+                notice=@"Enter an API key to use OpenAI.";
+            else if (on && mode==MWVoiceWhisperOnly && (!MWWhisperInstalled() || !MWWhisperResolvedModel(form.modelPath)))
+                notice=@"Whisper needs a local model. Choose Automatic or a compatible .bin file.";
+            else if (!MWSaveVoiceSettings(account.uid,linkedID,on,mode,form.language.selectedItem.representedObject,
+                                           form.downloadButton.state==NSControlStateValueOn,key,form.modelPath))
+                notice=MWVoiceModeUsesCloud(mode) ? @"Check your API key and login Keychain, then try again." :
+                    @"Couldn’t save transcription settings.";
+            else notice=on ? @"Automatic transcription is on." : @"Automatic transcription is off.";
+        } else return;
+        window.voiceStatus.stringValue=MWVoiceEnabled(account.uid,linkedID) ? MWL(@"On") : MWL(@"Off");
+        [self preferenceStatus:notice];
+    }];
 }
 - (void)refreshLoginState {
     if (_demo) return;
